@@ -15,12 +15,15 @@ enum Renderer {
     private static let ciContext = CIContext(options: [.workingColorSpace: colorSpace])
 
     /// 전체 이미지를 모자이크한 사본. 모자이크 영역은 이 사본을 잘라 그린다.
-    static func pixelated(_ base: CGImage) -> CGImage? {
+    /// 그림 전체를 모자이크 칸으로 나눈 그림. 칸 크기는 pt 기준(MosaicStyle.blockPoints × pixelScale)이라
+    /// 그림 크기와 상관없이 같고, 격자는 그림 왼쪽 위(0,0)에 맞춘다.
+    static func pixelated(_ base: CGImage, pixelScale: CGFloat) -> CGImage? {
         let input = CIImage(cgImage: base)
         let filter = CIFilter.pixellate()
         filter.inputImage = input.clampedToExtent()
-        filter.scale = Float(max(10, CGFloat(max(base.width, base.height)) / 70))
-        filter.center = .zero
+        filter.scale = Float(MosaicStyle.blockPixels(pixelScale: pixelScale))
+        // center 는 칸 경계가 지나는 점. CI 좌표는 아래가 0 이라 그림 위쪽 끝(height)에 맞춘다.
+        filter.center = CGPoint(x: 0, y: CGFloat(base.height))
         guard let output = filter.outputImage?.cropped(to: input.extent) else { return nil }
         return ciContext.createCGImage(output, from: input.extent, format: .RGBA8, colorSpace: colorSpace)
     }
@@ -31,13 +34,15 @@ enum Renderer {
     }
 
     /// 뒤집힌 현재 그래픽 문맥에 바탕 이미지와 주석을 픽셀 좌표로 그린다.
-    static func drawDocument(_ state: DocumentState, pixelated: CGImage?, pixelScale: CGFloat) {
+    /// - selectedID: 고른 주석(화면에서만). 그 화살표는 그림자 없이 그린다.
+    /// - editingStampID: 글을 고치는 중인 스탬프(띠의 글은 입력 칸이 대신 보여 준다).
+    static func drawDocument(_ state: DocumentState, pixelated: CGImage?, pixelScale: CGFloat, selectedID: UUID? = nil, editingStampID: UUID? = nil) {
         let size = CGSize(width: state.base.width, height: state.base.height)
         NSImage(cgImage: state.base, size: size).draw(in: CGRect(origin: .zero, size: size), from: .zero,
                                                        operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
         let pix = pixelated.map { NSImage(cgImage: $0, size: size) }
         for a in state.annotations {
-            a.draw(pixelated: pix, imageSize: size, pixelScale: pixelScale)
+            a.draw(pixelated: pix, imageSize: size, pixelScale: pixelScale, shadow: a.id != selectedID, stampTextVisible: a.id != editingStampID)
         }
     }
 
@@ -50,7 +55,7 @@ enum Renderer {
         let needsPixelate = state.annotations.contains { if case .pixelate = $0.shape { return true }; return false }
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
-        drawDocument(state, pixelated: needsPixelate ? pixelated(state.base) : nil, pixelScale: pixelScale)
+        drawDocument(state, pixelated: needsPixelate ? pixelated(state.base, pixelScale: pixelScale) : nil, pixelScale: pixelScale)
         NSGraphicsContext.restoreGraphicsState()
         return ctx.makeImage()
     }
@@ -181,4 +186,12 @@ enum Renderer {
         guard let cg = ctx.makeImage() else { return nil }
         return (cg, scale)
     }
+}
+
+/// 모자이크 칸. Skitch 사용자 화면에서 잰 값: 칸 16px, 같은 화면의 스탬프 바깥 반지름 54px(= 29pt)
+/// → 칸 ≈ 8.6pt. 칸 경계는 딱 끊기고 칸 안은 한 색(흐림 번짐 없음).
+enum MosaicStyle {
+    static let blockPoints: CGFloat = 8.6
+
+    static func blockPixels(pixelScale: CGFloat) -> CGFloat { max(2, (blockPoints * pixelScale).rounded()) }
 }

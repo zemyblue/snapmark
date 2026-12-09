@@ -89,7 +89,7 @@ final class ToolColumnView: NSView {
     var windowHeight: CGFloat = WindowLayout.defaultSize.height { didSet { needsLayout = true } }
 
     private var stackTop: CGFloat {
-        ((windowHeight - ColumnLayout.stackHeight) / 2 - WindowLayout.topChrome).rounded()
+        max(ColumnLayout.minTopMargin, ((windowHeight - ColumnLayout.stackHeight) / 2 - WindowLayout.topChrome).rounded())
     }
 
     private func rowY(_ row: Int) -> CGFloat { stackTop + CGFloat(row) * ColumnLayout.pitch }
@@ -174,7 +174,7 @@ final class ToolColumnView: NSView {
 
     private func drawGroupButton(_ g: ToolGroup, in r: CGRect) {
         let selected = tool.group == g && tool != .select
-        if selected { Self.drawSelectedBackground(in: r, crop: g == .crop) }
+        if selected { Self.drawSelectedBackground(in: r, crop: g.darkSelection) }
         IconArt.tool(displayedTool(for: g), in: r, color: selected ? Theme.iconSelected : Theme.icon, stamp: stampKind)
         if g.isGrouped { IconArt.cornerTriangle(in: r, color: selected ? .white : Theme.icon) }
     }
@@ -271,6 +271,19 @@ final class ToolColumnView: NSView {
         layout()
         if !wasOpen { slide(to: -ColumnLayout.slideDistance) }
         updateState()
+    }
+
+    /// 하위 열 바깥을 눌렀을 때: 압정이 꺼져 있으면 아무것도 바꾸지 않고 닫는다. 닫았으면 true.
+    @discardableResult
+    func closeSubForOutsideClick() -> Bool {
+        guard openSub != nil, !pinned else { return false }
+        closeSub(animated: true)
+        return true
+    }
+
+    /// 하위 열 빈 곳(단추 아닌 곳)을 눌러도 닫는다.
+    override func mouseDown(with event: NSEvent) {
+        if !closeSubForOutsideClick() { super.mouseDown(with: event) }
     }
 
     func closeSub(animated: Bool) {

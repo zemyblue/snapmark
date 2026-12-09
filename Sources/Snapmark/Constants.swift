@@ -89,15 +89,16 @@ enum ToolKind: Int, CaseIterable {
         case .text: return .text
         case .rectangle, .roundedRectangle, .ellipse, .line: return .shape
         case .marker, .highlighter: return .pen
-        case .stamp, .pixelate: return .stamp
+        case .stamp: return .stamp
+        case .pixelate: return .pixelate
         case .crop: return .crop
         }
     }
 }
 
-/// 왼쪽 도구 열의 도구 버튼(묶음 포함).
+/// 왼쪽 도구 열의 도구 버튼(묶음 포함). Skitch 순서: 화살표, 글자, 도형, 펜, 스탬프, 모자이크, 자르기.
 enum ToolGroup: Int, CaseIterable {
-    case arrow, text, shape, pen, stamp, crop
+    case arrow, text, shape, pen, stamp, pixelate, crop
 
     var help: String {
         switch self {
@@ -106,6 +107,7 @@ enum ToolGroup: Int, CaseIterable {
         case .shape: return AXHelp.shape
         case .pen: return AXHelp.pen
         case .stamp: return AXHelp.stamp
+        case .pixelate: return AXHelp.pixelate
         case .crop: return AXHelp.crop
         }
     }
@@ -115,8 +117,8 @@ enum ToolGroup: Int, CaseIterable {
         switch self {
         case .shape: return [.tool(.rectangle), .tool(.roundedRectangle), .tool(.ellipse), .tool(.line)]
         case .pen: return [.tool(.marker), .tool(.highlighter)]
-        case .stamp: return StampKind.allCases.map { .stamp($0) } + [.tool(.pixelate)]
-        case .arrow, .text, .crop: return []
+        case .stamp: return StampKind.allCases.map { .stamp($0) }
+        case .arrow, .text, .pixelate, .crop: return []
         }
     }
 
@@ -130,9 +132,13 @@ enum ToolGroup: Int, CaseIterable {
         case .shape: return .rectangle
         case .pen: return .marker
         case .stamp: return .stamp
+        case .pixelate: return .pixelate
         case .crop: return .crop
         }
     }
+
+    /// 어두운 선택 배경을 쓰는 도구(Skitch: 자르기·모자이크).
+    var darkSelection: Bool { self == .crop || self == .pixelate }
 
     /// 도구 열에서의 줄 번호(0부터, 40pt 간격).
     var row: Int { rawValue }
@@ -227,6 +233,7 @@ enum AXHelp {
     static let pen = "펜으로 자유롭게 그리기"
     static let stamp = "스탬프 찍기"
     static let crop = "잘라내거나 크기 바꾸기"
+    static let pixelate = "모자이크 처리"
     static let color = "선 색"
     static let size = "선 굵기"
     static let pin = "하위 도구를 계속 펼쳐 두기"
@@ -250,7 +257,8 @@ enum AXHelp {
 
 enum WindowLayout {
     static let defaultSize = NSSize(width: 1292, height: 774)
-    static let minSize = NSSize(width: 640, height: 460)
+    /// 도구 7개·색·굵기가 잘리지 않는 높이(도구 묶음 388pt + 위아래 막대).
+    static let minSize = NSSize(width: 640, height: 500)
     static let titlebarHeight: CGFloat = 28
     /// 캔버스 오른쪽 끝의 1pt 틈(Skitch 스크롤 영역 1234 = 1292 - 57 - 1).
     static let canvasRightInset: CGFloat = 1
@@ -286,7 +294,7 @@ enum ColumnLayout {
     /// 구분선 위쪽에서 색 버튼까지.
     static let colorOffsetFromSeparator: CGFloat = 26
     static let toolRows = ToolGroup.allCases.count
-    /// 도구 6개 + 구분선 + 색·굵기 전체 높이(348).
+    /// 도구 7개 + 구분선 + 색·굵기 전체 높이(388).
     static var stackHeight: CGFloat {
         CGFloat(toolRows) * pitch + colorOffsetFromSeparator + pitch + buttonSize
     }
@@ -298,6 +306,8 @@ enum ColumnLayout {
     /// 하위 항목이 내려갈 수 있는 마지막 줄(0부터, Skitch: 6).
     static let lastSubRow = 6
     static let cornerRadius: CGFloat = 6
+    /// 창이 낮아도 도구 묶음 맨 위가 도구 열 위로 넘어가 잘리지 않게 두는 여백.
+    static let minTopMargin: CGFloat = 4
     static let triangleSize: CGFloat = 5
     static let dimmedAlpha: CGFloat = 0.45
 }
@@ -339,8 +349,12 @@ enum TextBoxLayout {
 enum EditHandleLayout {
     /// 손잡이 점 반지름(Skitch 지름 12pt).
     static let radius: CGFloat = 6
-    /// 모양을 따라 겹쳐 그리는 파란 선 굵기.
-    static let lineWidth: CGFloat = 2
+    /// 모양을 따라 겹쳐 그리는 파란 선 굵기(Skitch 화살표 외곽 약 2.2pt).
+    static let lineWidth: CGFloat = 2.25
+    /// 스탬프 둘레 원 굵기.
+    static let ringLineWidth: CGFloat = 1.5
+    /// 손잡이 점 바깥 흰 테두리.
+    static let ringWidth: CGFloat = 2
     static let hit: CGFloat = 10
 }
 
@@ -468,10 +482,10 @@ enum Theme {
     /// 고른 글을 두르는 파란 선(Skitch 비교 그림에서 막대와 같은 파랑으로 보임. #92CCE5 는 가장자리 번짐).
     static let textBoxSelection = NSColor(srgbRed: 0.376, green: 0.718, blue: 0.882, alpha: 1)
     static let textBoxHandleFill = NSColor.white
-    /// 고른 주석 손잡이 점(Skitch #60B7E1, 흰 테두리 없음).
+    /// 고른 주석 손잡이 점(Skitch #60B7E1, 바깥에 흰 테두리 2pt).
     static let editHandleFill = NSColor(srgbRed: 0.376, green: 0.718, blue: 0.882, alpha: 1)
-    /// 고른 주석 모양을 따라 겹쳐 그리는 선.
-    static let editHandleLine = NSColor(srgbRed: 0.376, green: 0.718, blue: 0.882, alpha: 0.85)
+    /// 고른 주석 모양을 따라 겹쳐 그리는 선(Skitch #7DC3E3).
+    static let editHandleLine = NSColor(srgbRed: 0.490, green: 0.765, blue: 0.890, alpha: 1)
     /// 편집 중 글 상자 바탕: 흰색 약 63% (Skitch 에서 빨간 바탕 243,88,46 이 250,193,181 로 보임).
     /// 흰 이미지 위에서는 보이지 않고 어두운 이미지 위에서 밝은 회색.
     static let textBoxFill = NSColor.white.withAlphaComponent(0.63)
@@ -728,9 +742,10 @@ enum Palette {
     static let defaultColorIndex = 0
 
     /// 굵기 단계(포인트). 실제 픽셀 굵기는 이미지 배율을 곱한다.
-    static let strokeWidths: [CGFloat] = [2, 4, 6, 10, 16]
-    /// 같은 단계의 글자 크기(포인트).
-    static let fontSizes: [CGFloat] = [14, 20, 26, 34, 44]
+    /// Skitch "보통" 선·도형 굵기 3pt 를 잼. 나머지 단계는 글자 크기에서 잰 비율(두 단계마다 2배)로 채움(SPEC §1-4).
+    static let strokeWidths: [CGFloat] = [1.5, 2.1, 3, 4.2, 6]
+    /// 같은 단계의 글자 크기(포인트). Skitch 가장 작게·보통·가장 크게 글자 높이 10·20.5·40pt 를 잼(작게·크게는 비율로 채움).
+    static let fontSizes: [CGFloat] = [14, 20, 28, 40, 56]
     static let defaultSizeIndex = 2
     static let sizeLabels = ["가장 작게", "작게", "보통", "크게", "가장 크게"]
 

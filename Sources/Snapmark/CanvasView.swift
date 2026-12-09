@@ -100,6 +100,9 @@ final class CanvasView: NSView, NSTextFieldDelegate {
     var onOpenImage: ((URL) -> Void)?
     var onZoomChange: (() -> Void)?
     var onEscape: (() -> Void)?
+    /// 누름을 다른 곳에서 먼저 쓰면 true(예: 열린 하위 열 닫기). 그 누름으로는 그리지 않는다.
+    var onMouseDownIntercept: (() -> Bool)?
+    private var swallowingClick = false
 
     init(image: CGImage, pixelScale: CGFloat) {
         state = DocumentState(base: image, annotations: [])
@@ -126,6 +129,9 @@ final class CanvasView: NSView, NSTextFieldDelegate {
     var strokeWidth: CGFloat { Palette.strokeWidths[sizeIndex] * pixelScale }
     var fontSize: CGFloat { Palette.fontSizes[sizeIndex] * pixelScale }
     var selectedAnnotation: Annotation? { state.annotations.first { $0.id == selectedID } }
+
+    /// 고르기를 푼다.
+    func clearSelection() { selectedID = nil }
     var canUndo: Bool { !undoStack.isEmpty }
     var canRedo: Bool { !redoStack.isEmpty }
     var hasAnnotations: Bool { !state.annotations.isEmpty }
@@ -275,7 +281,7 @@ final class CanvasView: NSView, NSTextFieldDelegate {
 
     private var pixelated: CGImage? {
         if pixelatedDirty {
-            pixelatedCache = Renderer.pixelated(state.base)
+            pixelatedCache = Renderer.pixelated(state.base, pixelScale: pixelScale)
             pixelatedDirty = false
         }
         return pixelatedCache
@@ -307,7 +313,8 @@ final class CanvasView: NSView, NSTextFieldDelegate {
         var drawState = state
         if let inProgress { drawState.annotations.append(inProgress) }
         let needsPix = drawState.annotations.contains { if case .pixelate = $0.shape { return true }; return false }
-        Renderer.drawDocument(drawState, pixelated: needsPix ? pixelated : nil, pixelScale: pixelScale)
+        Renderer.drawDocument(drawState, pixelated: needsPix ? pixelated : nil, pixelScale: pixelScale,
+                              selectedID: editingTextID == nil ? selectedID : nil, editingStampID: stampEditID)
         NSGraphicsContext.restoreGraphicsState()
 
         if let sel = selectedAnnotation, editingTextID != sel.id, let r = selectedTextRect {
@@ -388,8 +395,15 @@ final class CanvasView: NSView, NSTextFieldDelegate {
     // MARK: 마우스
 
     override func mouseDown(with event: NSEvent) {
+        swallowingClick = onMouseDownIntercept?() ?? false
+        if swallowingClick { return }
+        if stampField != nil { commitStampText() }
         window?.makeFirstResponder(self)
         if textField != nil { commitText() }
+        if let sel = selectedAnnotation, sel.isStamp, let badge = stampBadgeRect, badge.contains(convert(event.locationInWindow, from: nil)) {
+            beginStampTextEditing(sel)
+            return
+        }
         let p = point(for: event)
         if let h = selectedTextHandle(atView: convert(event.locationInWindow, from: nil)) {
             beginTextDrag(h, at: p)
@@ -407,6 +421,7 @@ final class CanvasView: NSView, NSTextFieldDelegate {
         if tool != .crop, tool != .text, !event.modifierFlags.contains(.option), let hit = annotation(at: p) {
             selectedID = hit.id
             if event.clickCount == 2, hit.isText { beginTextEditing(existing: hit); return }
+            if event.clickCount == 2, hit.isStamp { beginStampTextEditing(hit); return }
             moveStartState = state
             movingSelection = true
             needsDisplay = true
@@ -434,6 +449,7 @@ final class CanvasView: NSView, NSTextFieldDelegate {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if swallowingClick { return }
         if textDrag != nil { updateTextDrag(point(for: event)); return }
         if let d = shapeDrag {
             guard let idx = state.annotations.firstIndex(where: { $0.id == d.start.id }) else { return }
@@ -474,6 +490,7 @@ final class CanvasView: NSView, NSTextFieldDelegate {
     }
 
     override func mouseUp(with event: NSEvent) {
+        if swallowingClick { swallowingClick = false; return }
         if textDrag != nil { finishTextDrag(); return }
         if let d = shapeDrag {
             shapeDrag = nil
@@ -544,7 +561,10 @@ final class CanvasView: NSView, NSTextFieldDelegate {
         case .marker: shape = .marker([a])
         case .highlighter: shape = .highlighter([a])
         case .pixelate: shape = .pixelate(r)
-        case .stamp: shape = .stamp(stampKind, a, Annotation.stampRadius(pixelScale: pixelScale), a == b ? nil : b)
+        case .stamp:
+            // Skitch: 끌면 그 방향으로 정해진 길이의 꼬리가 붙는다(끈 거리로 길어지지 않는다).
+            let r = Annotation.stampRadius(pixelScale: pixelScale)
+            shape = .stamp(stampKind, a, r, a.distance(to: b) < r * 0.5 ? nil : EditStyle.tailTip(center: a, radius: r, toward: b))
         case .select, .text, .crop: return nil
         }
         return Annotation(shape: shape, color: color, width: strokeWidth)
@@ -624,6 +644,7 @@ final class CanvasView: NSView, NSTextFieldDelegate {
     }
 
     func controlTextDidChange(_ obj: Notification) {
+        if let f = stampField, obj.object as? NSTextField === f { updateStampEditing(); return }
         textField.map { positionTextField($0) }
         needsDisplay = true
     }
@@ -631,6 +652,95 @@ final class CanvasView: NSView, NSTextFieldDelegate {
     private func removeEditHandles() {
         editHandles.forEach { $0.removeFromSuperview() }
         editHandles = []
+    }
+
+    // MARK: 스탬프 글
+
+    private var stampField: NSTextField?
+    private(set) var stampEditID: UUID?
+    private var stampUndoBase: DocumentState?
+
+    /// 고른 스탬프 옆 "a" 단추(보기 좌표). Skitch: 둘레 원 바깥, 꼬리 반대쪽 옆.
+    var stampBadgeRect: CGRect? {
+        guard tool != .crop, let sel = selectedAnnotation, case let .stamp(_, c, r, tip) = sel.shape else { return nil }
+        let cv = toView(c), ringR = r * EditStyle.ringFactor * displayScale
+        let left = (tip?.x ?? c.x + 1) >= c.x
+        let w = StampBadge.size.width, h = StampBadge.size.height
+        let x = left ? cv.x - ringR - w + StampBadge.overlap : cv.x + ringR - StampBadge.overlap
+        return CGRect(x: x, y: cv.y - h / 2, width: w, height: h)
+    }
+
+    /// 스탬프 글 입력을 시작한다. 처음 글은 스탬프 이름이고 모두 골라 둔다(치면 바뀜).
+    func beginStampTextEditing(_ a: Annotation) {
+        guard a.isStamp else { return }
+        selectedID = a.id
+        stampEditID = a.id
+        stampUndoBase = state
+        let initial = a.stampText ?? stampLabel(a)
+        if let i = state.annotations.firstIndex(where: { $0.id == a.id }) { state.annotations[i].stampText = initial }
+        let field = NSTextField(string: initial)
+        field.isBordered = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.textColor = .white
+        field.delegate = self
+        field.usesSingleLineMode = true
+        field.cell?.isScrollable = true
+        addSubview(field)
+        stampField = field
+        positionStampField()
+        window?.makeFirstResponder(field)
+        field.currentEditor()?.selectAll(nil)
+        needsDisplay = true
+    }
+
+    private func stampLabel(_ a: Annotation) -> String {
+        if case let .stamp(k, _, _, _) = a.shape { return k.label }
+        return ""
+    }
+
+    private var stampEditingString: String {
+        guard let f = stampField else { return "" }
+        return (f.currentEditor() as? NSTextView)?.string ?? f.stringValue
+    }
+
+    private func updateStampEditing() {
+        guard let id = stampEditID, let i = state.annotations.firstIndex(where: { $0.id == id }) else { return }
+        state.annotations[i].stampText = stampEditingString
+        positionStampField()
+        needsDisplay = true
+    }
+
+    private func positionStampField() {
+        guard let f = stampField, let id = stampEditID, let a = state.annotations.first(where: { $0.id == id }),
+              case let .stamp(_, c, r, _) = a.shape else { return }
+        let s = displayScale
+        f.font = NSFont.systemFont(ofSize: StampLabel.font(radius: r).pointSize * s, weight: .medium)
+        let lay = StampLabel.layout(center: c, radius: r, text: stampEditingString)
+        let o = toView(lay.textRect.origin)
+        f.frame = CGRect(x: o.x - 2, y: o.y - 1, width: lay.textRect.width * s + 24, height: lay.textRect.height * s + 2)
+    }
+
+    /// 입력 칸(보기 좌표). 시험용.
+    var stampFieldFrame: CGRect? { stampField?.frame }
+
+    /// 스탬프 글을 확정한다. 비우면 띠를 없앤다. 되돌리기 한 번으로 이전 글로 돌아간다.
+    func commitStampText() {
+        guard let f = stampField, let id = stampEditID else { return }
+        let text = stampEditingString.trimmingCharacters(in: .whitespacesAndNewlines)
+        stampField = nil
+        f.delegate = nil
+        f.removeFromSuperview()
+        stampEditID = nil
+        let base = stampUndoBase
+        stampUndoBase = nil
+        if let i = state.annotations.firstIndex(where: { $0.id == id }) {
+            state.annotations[i].stampText = text.isEmpty ? nil : text
+            let before = base?.annotations.first { $0.id == id }?.stampText
+            if before != state.annotations[i].stampText, let base { pushUndo(base); onChange?() }
+        }
+        window?.makeFirstResponder(self)
+        needsDisplay = true
     }
 
     // MARK: 주석 손잡이
@@ -651,22 +761,26 @@ final class CanvasView: NSView, NSTextFieldDelegate {
 
     /// Skitch 처럼 모양을 따라 파란 선을 겹쳐 그리고, 손잡이 자리에 파란 점을 찍는다.
     private func drawEditHandles(for a: Annotation) {
-        if let path = a.selectionPath {
+        if let path = a.selectionPath(pixelScale: pixelScale) {
             NSGraphicsContext.saveGraphicsState()
             let t = NSAffineTransform()
             t.translateX(by: imageOrigin.x, yBy: imageOrigin.y)
             t.scale(by: displayScale)
             let p = t.transform(path)
-            p.lineWidth = EditHandleLayout.lineWidth
+            p.lineWidth = a.isStamp ? EditHandleLayout.ringLineWidth : EditHandleLayout.lineWidth
             p.lineCapStyle = .round
             p.lineJoinStyle = .round
             Theme.editHandleLine.setStroke()
             p.stroke()
             NSGraphicsContext.restoreGraphicsState()
         }
-        let r = EditHandleLayout.radius
-        Theme.editHandleFill.setFill()
+        if a.isStamp, stampField == nil, let badge = stampBadgeRect { StampBadge.draw(in: badge) }
+        // 파란 점과 바깥 흰 테두리(Skitch: 지름 12pt + 흰 2pt)
+        let r = EditHandleLayout.radius, ring = EditHandleLayout.ringWidth
         for (_, p) in editHandlePoints() {
+            NSColor.white.setFill()
+            NSBezierPath(ovalIn: CGRect(x: p.x - r - ring, y: p.y - r - ring, width: (r + ring) * 2, height: (r + ring) * 2)).fill()
+            Theme.editHandleFill.setFill()
             NSBezierPath(ovalIn: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2)).fill()
         }
     }
@@ -767,6 +881,13 @@ final class CanvasView: NSView, NSTextFieldDelegate {
     private var pendingTextAnnotation: Annotation?
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if control === stampField {
+            // 스탬프 글은 한 줄: Return·Esc 모두 확정
+            if commandSelector == #selector(NSResponder.insertNewline(_:)) || commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+                commitStampText(); return true
+            }
+            return false
+        }
         // Skitch 처럼 Return 은 줄바꿈, Esc 는 확정.
         if commandSelector == #selector(NSResponder.insertNewline(_:)) { textView.insertNewlineIgnoringFieldEditor(nil); return true }
         if commandSelector == #selector(NSResponder.cancelOperation(_:)) { commitText(); return true }
@@ -774,6 +895,7 @@ final class CanvasView: NSView, NSTextFieldDelegate {
     }
 
     func controlTextDidEndEditing(_ obj: Notification) {
+        if let f = stampField, obj.object as? NSTextField === f { commitStampText(); return }
         if textField != nil { commitText() }
     }
 
@@ -1282,5 +1404,21 @@ enum CursorArt {
             r.fill(using: .sourceAtop)
             return true
         }
+    }
+}
+
+/// 고른 스탬프 옆 "a" 단추 그림(Skitch: 어두운 반 알약, 흰 a, 약 32×30pt).
+enum StampBadge {
+    static let size = CGSize(width: 32, height: 30)
+    /// 둘레 원에 겹치는 폭.
+    static let overlap: CGFloat = 2
+    static let fill = NSColor(white: 0.18, alpha: 1)
+
+    static func draw(in r: CGRect) {
+        fill.setFill()
+        NSBezierPath(roundedRect: r, xRadius: r.height / 2, yRadius: r.height / 2).fill()
+        let a = NSAttributedString(string: "a", attributes: [.font: NSFont.systemFont(ofSize: 19, weight: .heavy), .foregroundColor: NSColor.white])
+        let s = a.size()
+        a.draw(at: CGPoint(x: r.midX - s.width / 2, y: r.midY - s.height / 2))
     }
 }

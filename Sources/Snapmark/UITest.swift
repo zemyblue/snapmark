@@ -1,4 +1,5 @@
 import AppKit
+import CoreImage.CIFilterBuiltins
 import Carbon.HIToolbox
 
 /// --ui-test <이미지> <결과 폴더>
@@ -152,10 +153,150 @@ final class UITestRunner {
         guard let a = canvas.selectedAnnotation else { return }
         var r = CGRect(p1: canvas.toView(a.bounds.origin), p2: canvas.toView(CGPoint(x: a.bounds.maxX, y: a.bounds.maxY)))
         for (_, p) in canvas.editHandlePoints() { r = r.union(CGRect(origin: p, size: .zero)) }
-        if let path = a.selectionPath { let b = path.bounds; r = r.union(CGRect(p1: canvas.toView(b.origin), p2: canvas.toView(CGPoint(x: b.maxX, y: b.maxY)))) }
+        if let path = a.selectionPath(pixelScale: canvas.pixelScale) { let b = path.bounds; r = r.union(CGRect(p1: canvas.toView(b.origin), p2: canvas.toView(CGPoint(x: b.maxX, y: b.maxY)))) }
         let w = frameInWindow(canvas)
         let crop = r.insetBy(dx: -40, dy: -40).offsetBy(dx: w.minX, dy: w.minY)
         print("     자르기 \(Int(crop.minX)) \(Int(crop.minY)) \(Int(crop.width)) \(Int(crop.height))")
+    }
+
+    /// 회색 바탕에 주석 하나를 그려 픽셀을 본다(Skitch 2.9 캡처를 잰 값과 비교).
+    /// 가로·세로 색 띠 그림(빨강은 가로, 초록은 세로로 바뀌어 칸마다 평균 색이 다르다).
+    static func gradientImage(width: Int, height: Int) -> CGImage? {
+        var px = [UInt8](repeating: 255, count: width * height * 4)
+        for y in 0..<height {
+            for x in 0..<width {
+                let i = (y * width + x) * 4
+                px[i] = UInt8((x * 5) % 256); px[i + 1] = UInt8((y * 7) % 256); px[i + 2] = 80
+            }
+        }
+        guard let provider = CGDataProvider(data: Data(px) as CFData) else { return nil }
+        return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
+                       space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                       provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+    }
+
+    /// 모자이크 그림에서 왼쪽 위부터 가로·세로로 색이 바뀌는 자리(픽셀, 위가 0).
+    static func mosaicEdges(_ img: CGImage, row: Int, col: Int, limit: Int) -> (x: [Int], y: [Int]) {
+        let rep = NSBitmapImageRep(cgImage: img)
+        func key(_ x: Int, _ y: Int) -> [Int] {
+            guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { return [] }
+            return [c.redComponent, c.greenComponent, c.blueComponent].map { Int(($0 * 255).rounded()) }
+        }
+        var xs: [Int] = [], ys: [Int] = []
+        for x in 1..<min(limit, img.width) where key(x, row) != key(x - 1, row) { xs.append(x) }
+        for y in 1..<min(limit, img.height) where key(col, y) != key(col, y - 1) { ys.append(y) }
+        return (xs, ys)
+    }
+
+    private func mosaicChecks() {
+        // 비교 그림용: 가짜 그림(시험 그림)의 같은 자리를 예전 방식(긴 변/70 px)과 새 방식으로 저장
+        let base = canvas.state.base, ps = canvas.pixelScale
+        let crop = CGRect(x: base.width / 3, y: base.height / 3, width: Int(240 * ps), height: Int(160 * ps))
+        func save(_ img: CGImage?, _ name: String) {
+            guard let img, let c = img.cropping(to: crop),
+                  let d = NSBitmapImageRep(cgImage: c).representation(using: .png, properties: [:]) else { return }
+            try? d.write(to: outDir.appendingPathComponent(name))
+        }
+        let oldF = CIFilter.pixellate()
+        oldF.inputImage = CIImage(cgImage: base).clampedToExtent()
+        oldF.scale = Float(max(10, CGFloat(max(base.width, base.height)) / 70))
+        oldF.center = .zero
+        let oldImg = oldF.outputImage.flatMap { CIContext().createCGImage($0, from: CGRect(x: 0, y: 0, width: base.width, height: base.height)) }
+        save(base, "mosaic-original.png")
+        save(oldImg, "mosaic-old.png")
+        save(Renderer.pixelated(base, pixelScale: ps), "mosaic-new.png")
+        print("     모자이크 비교: 배율 \(ps), 예전 칸 \(Int(max(10, CGFloat(max(base.width, base.height)) / 70)))px, 새 칸 \(Int(MosaicStyle.blockPixels(pixelScale: ps)))px")
+        // 그림 크기 둘 × 배율 둘: 칸 크기(pt)가 늘 같아야 한다
+        for (w, h) in [(900, 600), (3024, 1964)] {
+            for ps in [CGFloat(1), 2] {
+                guard let img = Self.gradientImage(width: w, height: h), let pix = Renderer.pixelated(img, pixelScale: ps) else {
+                    expect(false, "모자이크 그림 만들기 \(w)×\(h)"); continue
+                }
+                let b = Int(MosaicStyle.blockPixels(pixelScale: ps))
+                let e = Self.mosaicEdges(pix, row: 3, col: 3, limit: b * 6 + 2)
+                let wantX = (1...6).map { $0 * b }, wantY = (1...6).map { $0 * b }
+                expect(e.x == wantX && e.y == wantY,
+                       "\(w)×\(h) 배율 \(Int(ps)): 칸 \(b)px = \(MosaicStyle.blockPoints)pt, 격자는 그림 왼쪽 위 기준 (가로 \(e.x.prefix(3)) 세로 \(e.y.prefix(3)))")
+                // 칸 안은 한 색(흐림 번짐 없음)
+                let rep = NSBitmapImageRep(cgImage: pix)
+                let c1 = rep.colorAt(x: b + 1, y: b + 1), c2 = rep.colorAt(x: 2 * b - 2, y: 2 * b - 2)
+                expect(c1 == c2, "\(w)×\(h) 배율 \(Int(ps)): 칸 안은 한 색")
+            }
+        }
+    }
+
+    private func styleChecks(ps: CGFloat) {
+        let size = 400
+        func render(_ a: Annotation, shadow: Bool = true) -> NSBitmapImageRep {
+            let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: size, pixelsHigh: size, bitsPerSample: 8, samplesPerPixel: 4,
+                                       hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+            NSGraphicsContext.saveGraphicsState()
+            let ctx = NSGraphicsContext(bitmapImageRep: rep)!
+            NSGraphicsContext.current = ctx
+            NSColor(white: 0.5, alpha: 1).setFill()
+            CGRect(x: 0, y: 0, width: size, height: size).fill()
+            ctx.cgContext.translateBy(x: 0, y: CGFloat(size))
+            ctx.cgContext.scaleBy(x: 1, y: -1)
+            a.draw(pixelated: nil, imageSize: CGSize(width: size, height: size), pixelScale: 2, shadow: shadow)
+            NSGraphicsContext.restoreGraphicsState()
+            return rep
+        }
+        // 뒤집힌 좌표(위가 0)의 점 밝기
+        func lum(_ rep: NSBitmapImageRep, _ x: Int, _ y: Int) -> CGFloat {
+            let c = rep.colorAt(x: x, y: y)!.usingColorSpace(.deviceRGB)!
+            return (c.redComponent + c.greenComponent + c.blueComponent) / 3
+        }
+        let red = Palette.colors[0], w = Palette.strokeWidths[Palette.defaultSizeIndex] * 2
+        // 사각형·선·타원·마커: 선 바로 바깥이 바탕 그대로(흰 테두리·그림자 없음)
+        let rect = render(Annotation(shape: .rectangle(CGRect(x: 100, y: 100, width: 200, height: 150)), color: red, width: w))
+        let outside = Int(250 + w / 2 + 3)
+        expect(abs(lum(rect, 200, outside) - 0.5) < 0.02 && abs(lum(rect, 200, Int(100 - w / 2 - 3)) - 0.5) < 0.02,
+               "사각형: 흰 테두리·그림자 없음 (바깥 밝기 \(String(format: "%.2f", lum(rect, 200, outside))))")
+        let ell = render(Annotation(shape: .ellipse(CGRect(x: 100, y: 100, width: 200, height: 150)), color: red, width: w))
+        expect(abs(lum(ell, 200, outside) - 0.5) < 0.02, "타원: 흰 테두리 없음")
+        let line = render(Annotation(shape: .line(CGPoint(x: 80, y: 200), CGPoint(x: 320, y: 200)), color: red, width: w))
+        expect(abs(lum(line, 200, outside - 50) - 0.5) < 0.02, "선: 흰 테두리 없음")
+        let mk = render(Annotation(shape: .marker([CGPoint(x: 80, y: 200), CGPoint(x: 200, y: 200), CGPoint(x: 320, y: 200)]), color: red, width: w))
+        expect(abs(lum(mk, 200, Int(200 + w / 2 + 3)) - 0.5) < 0.02, "마커: 흰 테두리·그림자 없음")
+        // 화살표: 흰 테두리 없이 아래쪽에만 그림자
+        let arrowShape = Shape.arrow(CGPoint(x: 60, y: 200), CGPoint(x: 340, y: 200))
+        let ar = render(Annotation(shape: arrowShape, color: red, width: w))
+        let arPath = Arrow.path(from: CGPoint(x: 60, y: 200), to: CGPoint(x: 340, y: 200), width: w)
+        var half: CGFloat = 0
+        while arPath.contains(CGPoint(x: 150, y: 200 + half + 0.25)) && half < 100 { half += 0.25 }
+        let below = lum(ar, 150, Int(200 + half + 3)), above = lum(ar, 150, Int(200 - half - 4))
+        expect(below < 0.47 && above > 0.48, "화살표: 흰 테두리 없음, 아래로 그림자 (위 \(String(format: "%.2f", above)), 아래 \(String(format: "%.2f", below)))")
+        let arPlain = render(Annotation(shape: arrowShape, color: red, width: w), shadow: false)
+        expect(abs(lum(arPlain, 150, Int(200 + half + 3)) - 0.5) < 0.02, "고른 화살표는 그림자 없이 그림(Skitch 와 같음)")
+        // 스탬프 꼬리: 띠 반폭 0.575R, 끝 0.45R 만 뾰족
+        let r: CGFloat = 50, c = CGPoint(x: 150, y: 150), tip = CGPoint(x: 150 + 130, y: 150)
+        if let tail = StampArt.tailPath(center: c, radius: r, tip: tip) {
+            let ringR = r * StampTail.ringFactor, hw = ringR * StampTail.halfWidthFactor
+            let shoulder = 130 - ringR * StampTail.pointFactor
+            expect(tail.contains(CGPoint(x: c.x + shoulder - 2, y: c.y + hw - 1)) && !tail.contains(CGPoint(x: c.x + shoulder - 2, y: c.y + hw + 2)),
+                   "스탬프 꼬리: 두툼한 띠(반폭 \(Int(hw))px = 0.575R)")
+            expect(tail.contains(CGPoint(x: tip.x - 2, y: tip.y)) && !tail.contains(CGPoint(x: tip.x - 10, y: tip.y + hw * 0.6)),
+                   "스탬프 꼬리: 끝이 뾰족한 오각형")
+            expect(abs(tail.bounds.height - hw * 2) < 1, "스탬프 꼬리 폭이 길이와 상관없이 같음")
+        } else { expect(false, "스탬프 꼬리 있음") }
+        // 화살표: 꼬리는 가늘고 머리 쪽으로 점점 굵어지는 쐐기, 머리 크기는 길이와 상관없이 같음(Skitch 보통 크기 값)
+        let w3: CGFloat = 3
+        func halfWidth(_ path: NSBezierPath, atX x: CGFloat) -> CGFloat {
+            var h: CGFloat = 0
+            while path.contains(CGPoint(x: x, y: 200 + h + 0.25)) && h < 200 { h += 0.25 }
+            return h
+        }
+        let long = Arrow.path(from: CGPoint(x: 0, y: 200), to: CGPoint(x: 600, y: 200), width: w3)
+        let shaft = 600 - Arrow.headLength(w3)
+        let hTail = halfWidth(long, atX: 2), hMid = halfWidth(long, atX: shaft * 0.5), hNeck = halfWidth(long, atX: shaft - 1)
+        expect(hTail < 2 && hMid > hTail * 1.8 && hNeck > hMid * 1.8 && abs(hNeck - w3 * Arrow.neckHalfFactor) < 0.5,
+               "화살표 몸통이 쐐기 모양 (반폭 꼬리 \(String(format: "%.1f", hTail)) → 가운데 \(String(format: "%.1f", hMid)) → 목 \(String(format: "%.1f", hNeck)))")
+        let short = Arrow.path(from: CGPoint(x: 0, y: 200), to: CGPoint(x: 300, y: 200), width: w3)
+        expect(abs(long.bounds.height - short.bounds.height) < 0.5 && abs(long.bounds.height - Arrow.headHalfWidth(w3) * 2) < 0.5,
+               "화살표 머리 폭이 길이와 상관없이 같음 (\(Int(long.bounds.height))pt, Skitch 37.5pt)")
+        expect(Palette.strokeWidths[Palette.defaultSizeIndex] == 3 && Palette.fontSizes[Palette.defaultSizeIndex] == 28
+               && zip(Palette.strokeWidths, Palette.strokeWidths.dropFirst()).allSatisfy { $0 < $1 }, "크기 단계: 보통 선 3pt·글자 28pt, 점점 커짐")
+        _ = ps
     }
 
     /// 창 왼쪽 위 기준 좌표(위가 0).
@@ -194,7 +335,7 @@ final class UITestRunner {
         expect(arrowF.size == CGSize(width: 42, height: 42) && arrowF.minX == 6, "도구 버튼 42×42, x=6 (\(arrowF))")
         expect(textF.minY - arrowF.minY == 40, "도구 간격 40")
         expect(abs((arrowF.minY + sizeF.maxY) / 2 - H / 2) <= 1, "도구 묶음이 창 세로 가운데 (위 \(arrowF.minY), 아래 \(sizeF.maxY))")
-        expect(frameInWindow(column.colorButton).minY - arrowF.minY == 266, "색 버튼 위치(구분선 아래)")
+        expect(frameInWindow(column.colorButton).minY - arrowF.minY == ColumnLayout.colorY, "색 버튼 위치(구분선 아래, \(Int(ColumnLayout.colorY)))")
         let scrollF = frameInWindow(editor.scrollView)
         expect(scrollF.minX == 57 && scrollF.minY == 70 && scrollF.width == 1234 && scrollF.height == 672, "캔버스 영역 \(scrollF)")
         let tb = editor.topBar
@@ -242,6 +383,73 @@ final class UITestRunner {
         pump(0.3)
         expect(column.openSub == nil, "Esc 로 하위 열 닫힘")
 
+        print("1-2. 모자이크는 도구 열 단추(스탬프와 자르기 사이)")
+        expect(ToolGroup.allCases == [.arrow, .text, .shape, .pen, .stamp, .pixelate, .crop], "도구 열 순서: 화살표·글자·도형·펜·스탬프·모자이크·자르기")
+        expect(!ToolGroup.pixelate.isGrouped && !ToolGroup.stamp.subItems.contains(.tool(.pixelate)), "모자이크는 하위 열이 없고 스탬프 하위 열에서 빠짐")
+        let savedFrame = window.frame
+        for (label, size) in [("기본 창", WindowLayout.defaultSize), ("가장 작은 창", WindowLayout.minSize)] {
+            window.setFrame(NSRect(origin: savedFrame.origin, size: size), display: true)
+            pump(0.2)
+            let colFrame = frameInWindow(column)
+            let mf = frameInWindow(column.groupButtons[.pixelate]!)
+            let sf = frameInWindow(column.groupButtons[.stamp]!), cf = frameInWindow(column.groupButtons[.crop]!)
+            expect(colFrame.contains(mf) && mf.minY > sf.minY && mf.minY < cf.minY,
+                   "\(label): 모자이크 단추가 스탬프와 자르기 사이에 보임 (\(Int(mf.minY))~\(Int(mf.maxY)) / 열 \(Int(colFrame.minY))~\(Int(colFrame.maxY)))")
+            expect(frameInWindow(column.groupButtons[.arrow]!).minY >= colFrame.minY && frameInWindow(column.sizeButton).maxY <= colFrame.maxY,
+                   "\(label): 도구·색·굵기 단추가 잘리지 않음")
+            column.groupButtons[.pixelate]!.performClick(nil)
+            pump(0.2)
+            expect(canvas.tool == .pixelate && column.openSub == nil, "\(label): 모자이크 단추를 누르면 바로 모자이크 도구(하위 열 없음)")
+            column.groupButtons[.pixelate]!.performClick(nil)
+            expect(column.openSub == nil, "\(label): 다시 눌러도 하위 열이 열리지 않음")
+            snapshot(size == WindowLayout.defaultSize ? "column-mosaic" : "column-mosaic-small")
+            column.groupButtons[.stamp]!.performClick(nil)
+            column.groupButtons[.stamp]!.performClick(nil)
+            pump(0.3)
+            expect(column.subButtons.count == StampKind.allCases.count && column.subButton(matching: ToolKind.pixelate.label) == nil, "\(label): 스탬프 하위 열은 스탬프 5개만")
+            if size == WindowLayout.minSize {
+                let pinF = frameInWindow(column.pinButton)
+                expect(pinF.minY >= colFrame.minY && column.subButtons.allSatisfy { colFrame.contains(frameInWindow($0)) }, "\(label): 스탬프 하위 열·압정이 잘리지 않음")
+            }
+            key("\u{1b}", code: 53)
+            pump(0.3)
+        }
+        window.setFrame(savedFrame, display: true)
+        pump(0.2)
+        tool(.arrow)
+
+        print("1-3. 하위 열 바깥을 누르면 닫힘")
+        let n13 = count()
+        column.groupButtons[.shape]!.performClick(nil)
+        column.groupButtons[.shape]!.performClick(nil)
+        pump(0.3)
+        let toolBefore = canvas.tool
+        expect(column.openSub == .group(.shape), "도형 하위 열 열림")
+        drag((0.06, 0.10), (0.14, 0.18))
+        pump(0.3)
+        expect(column.openSub == nil && count() == n13 && canvas.tool == toolBefore, "캔버스를 누르면 하위 열만 닫히고 그려지지 않음")
+        drag((0.06, 0.10), (0.14, 0.18))
+        expect(count() == n13 + 1, "닫힌 뒤에는 캔버스에 그려짐")
+        key("z", code: 6, flags: .command)
+        column.groupButtons[.shape]!.performClick(nil)
+        column.groupButtons[.shape]!.performClick(nil)
+        pump(0.3)
+        let colBottom = column.convert(NSPoint(x: column.bounds.midX, y: column.bounds.maxY - 6), to: nil)
+        mouse(.leftMouseDown, colBottom); mouse(.leftMouseUp, colBottom)
+        pump(0.3)
+        expect(column.openSub == nil && canvas.tool == toolBefore, "도구 열 빈 곳을 누르면 하위 열만 닫힘")
+        column.sizeButton.performClick(nil)
+        pump(0.3)
+        key("\u{1b}", code: 53)
+        pump(0.3)
+        expect(column.openSub == nil, "Esc 로 굵기 하위 열 닫힘")
+        expect(count() == n13, "하위 열 닫기 시험 되돌리기")
+
+        print("1-4. 굵기 단추 사선이 원 테두리에 닿지 않음")
+        let innerR: CGFloat = 9.5
+        expect(SizeIcon.slashHalf * 2.squareRoot() + 7 / 2 < innerR, "가장 굵은 사선 끝도 안쪽 원(반지름 9.5) 안에 떨어져 있음")
+        snapshot("size-button")
+
         print("2. 마커·하이라이터·모자이크·스탬프")
         tool(.marker); drag((0.10, 0.60), (0.30, 0.70))
         tool(.highlighter); drag((0.10, 0.80), (0.40, 0.80))
@@ -255,6 +463,9 @@ final class UITestRunner {
         stamp(.question); drag((0.88, 0.50), (0.95, 0.62))
         if case let .stamp(k, _, _, tip)? = canvas.state.annotations.last?.shape {
             expect(k == .question && tip != nil, "끌면 꼬리 달린 질문 스탬프")
+            if case let .stamp(_, c, r, t?)? = canvas.state.annotations.last?.shape {
+                expect(abs(t.distance(to: c) - r * EditStyle.defaultTailFactor) < 1, "멀리 끌어도 꼬리 길이는 정해진 길이(반지름 × \(EditStyle.defaultTailFactor))")
+            }
         } else { expect(false, "꼬리 스탬프") }
         expect(count() == 10, "주석 10개")
         tool(.arrow)
@@ -565,7 +776,7 @@ final class UITestRunner {
         // 스탬프: 크기와 꼬리 끝
         let r0s = Annotation.stampRadius(pixelScale: ps)
         key("z", code: 6, flags: .command) // 앞 주석 붙여 넣기 되돌리기
-        let st = place(.stamp(.approved, pt(0.34, 0.34), r0s, pt(0.40, 0.42)))
+        let st = place(.stamp(.approved, pt(0.34, 0.34), r0s, CGPoint(x: pt(0.34, 0.34).x + r0s * 1.14, y: pt(0.34, 0.34).y + r0s * 1.14))) // Skitch 와 같은 꼬리 길이(1.83R)
         expect(canvas.editHandlePoints().count == 1, "스탬프 손잡이 1개(둘레 원 위)")
         snapshotSelection("handles-stamp")
         if case let .stamp(_, c0, r0, t0) = st.shape, let t0, let h = canvas.editHandlePoint(.stampTail) {
@@ -586,9 +797,123 @@ final class UITestRunner {
             undoBack(st2, "꼬리 만들기")
         }
 
+        print("5-3b. 스탬프 옆 글 띠")
+        key("z", code: 6, flags: .command) // 앞 스탬프 붙여 넣기 되돌리기
+        let sc = pt(0.34, 0.34)
+        let sx = place(.stamp(.rejected, sc, r0s, EditStyle.tailTip(center: sc, radius: r0s, toward: CGPoint(x: sc.x, y: sc.y + 100))))
+        func stampNow() -> Annotation? { canvas.state.annotations.first { $0.id == sx.id } }
+        let sw = canvas.convert(canvas.toView(sc), to: nil)
+        mouse(.leftMouseDown, sw); mouse(.leftMouseUp, sw)
+        mouse(.leftMouseDown, sw, clicks: 2); mouse(.leftMouseUp, sw, clicks: 2)
+        pump(0.1)
+        var stv = window.firstResponder as? NSTextView
+        expect(canvas.stampEditID == sx.id && canvas.stampFieldFrame != nil, "스탬프를 두 번 누르면 글 입력 시작")
+        expect(stv?.string == StampKind.rejected.label && stv?.selectedRange().length == (StampKind.rejected.label as NSString).length,
+               "처음 글은 스탬프 이름(\(StampKind.rejected.label))이고 모두 골라져 있음")
+        if let t = stv { t.insertText("다시 확인", replacementRange: t.selectedRange()) }
+        pump(0.1)
+        snapshot("stamp-text-editing")
+        key("\r", code: 36)
+        expect(stampNow()?.stampText == "다시 확인" && canvas.stampEditID == nil, "Return 으로 확정: 띠에 \"다시 확인\"")
+        if let a = stampNow(), case let .stamp(_, c, r, _) = a.shape {
+            let lay = StampLabel.layout(center: c, radius: r, text: "다시 확인")
+            expect(a.bounds.contains(lay.pill) && lay.pill.minX == c.x && abs(lay.pill.midY - c.y) < 0.5, "띠는 스탬프 가운데 높이에서 오른쪽으로 뻗음")
+            expect(abs(lay.pill.height - r * StampTail.ringFactor * StampLabel.heightFactor) < 0.5, "띠 높이 1.33R")
+            // 저장 그림에도 띠가 들어감: 띠 오른쪽 끝 근처가 검다
+            if let img = Renderer.flatten(canvas.state, pixelScale: ps) {
+                let rep = NSBitmapImageRep(cgImage: img)
+                let probe = CGPoint(x: lay.pill.maxX - lay.pill.height * 0.6, y: lay.pill.midY)
+                let col = rep.colorAt(x: Int(probe.x), y: Int(probe.y))?.usingColorSpace(.sRGB)
+                expect(col.map { $0.redComponent < 0.15 && $0.greenComponent < 0.15 } == true, "저장 그림에 검은 띠가 들어감")
+            }
+        }
+        canvas.clearSelection()
+        snapshot("stamp-text")
+        let stb = stampNow().map { CGRect(p1: canvas.toView($0.bounds.origin), p2: canvas.toView(CGPoint(x: $0.bounds.maxX, y: $0.bounds.maxY))) } ?? .zero
+        let twf = frameInWindow(canvas)
+        print("     자르기 \(Int(stb.minX + twf.minX - 30)) \(Int(stb.minY + twf.minY - 30)) \(Int(stb.width + 60)) \(Int(stb.height + 60))")
+        key("z", code: 6, flags: .command)
+        expect(stampNow()?.stampText == nil && count() > n53, "되돌리기 한 번으로 글만 사라짐")
+        // 고른 스탬프 옆 "a" 단추로 시작
+        mouse(.leftMouseDown, sw); mouse(.leftMouseUp, sw)
+        if let badge = canvas.stampBadgeRect {
+            let bw = canvas.convert(CGPoint(x: badge.midX, y: badge.midY), to: nil)
+            mouse(.leftMouseDown, bw); mouse(.leftMouseUp, bw)
+            pump(0.1)
+            expect(canvas.stampEditID == sx.id, "고른 스탬프 옆 a 단추를 누르면 글 입력 시작")
+            stv = window.firstResponder as? NSTextView
+            if let t = stv { t.insertText("메모", replacementRange: t.selectedRange()) }
+            key("\r", code: 36)
+            expect(stampNow()?.stampText == "메모", "a 단추로 쓴 글 확정")
+        } else { expect(false, "고른 스탬프 옆 a 단추 보임") }
+        // 다시 고쳐서 비우면 띠가 사라짐
+        mouse(.leftMouseDown, sw, clicks: 2); mouse(.leftMouseUp, sw, clicks: 2)
+        pump(0.1)
+        stv = window.firstResponder as? NSTextView
+        if let t = stv { t.selectAll(nil); t.insertText("", replacementRange: t.selectedRange()) }
+        key("\r", code: 36)
+        expect(stampNow()?.stampText == nil, "글을 지우면 띠도 사라짐")
+        key("z", code: 6, flags: .command)
+        expect(stampNow()?.stampText == "메모", "지운 것도 되돌리기로 돌아옴")
+
+        print("5-3c. 모자이크 칸 크기(pt 고정)")
+        mosaicChecks()
+
         key("z", code: 6, flags: .command)
         for _ in 0..<16 where count() > n53 { key("z", code: 6, flags: .command) }
         expect(count() == n53, "손잡이 시험 되돌리기")
+
+        print("5-4. 주석 모양 (흰 테두리 없음, 화살표 그림자, 스탬프 꼬리, 고른 표시)")
+        styleChecks(ps: ps)
+        let sa = place(.arrow(pt(0.30, 0.30), pt(0.40, 0.36)))
+        expect(canvas.selectedID == sa.id, "화살표 고름")
+        if let h = canvas.editHandlePoint(.end(1)), let rep = canvas.bitmapImageRepForCachingDisplay(in: canvas.visibleRect) {
+            // 점: 가운데는 파랗고, 바깥 고리는 흰색(Skitch 와 같이 흰 테두리)
+            canvas.cacheDisplay(in: canvas.visibleRect, to: rep)
+            let sx = CGFloat(rep.pixelsWide) / canvas.visibleRect.width
+            func at(_ dx: CGFloat) -> NSColor? {
+                rep.colorAt(x: Int((h.x + dx - canvas.visibleRect.minX) * sx), y: Int((h.y - canvas.visibleRect.minY) * sx))?.usingColorSpace(.sRGB)
+            }
+            let ringOffset = EditHandleLayout.radius + EditHandleLayout.ringWidth / 2
+            let centre = at(0), ring = at(ringOffset)
+            expect(centre.map { $0.blueComponent - $0.redComponent > 0.25 } == true && ring.map { $0.redComponent > 0.9 && $0.greenComponent > 0.9 && $0.blueComponent > 0.9 } == true,
+                   "손잡이 점: 파란 점 + 바깥 흰 테두리")
+        }
+        snapshotSelection("style-arrow-selected")
+        _ = place(.rectangle(rc(0.42, 0.28, 0.08, 0.06)))
+        canvas.clearSelection()
+        pump(0.1)
+        snapshot("style-shapes")
+        let shapesBox = CGRect(p1: canvas.toView(sa.bounds.origin), p2: canvas.toView(CGPoint(x: pixelW * 0.52, y: pixelH * 0.36)))
+        let wf = frameInWindow(canvas)
+        let sb = shapesBox.insetBy(dx: -40, dy: -40).offsetBy(dx: wf.minX, dy: wf.minY)
+        print("     자르기 \(Int(sb.minX)) \(Int(sb.minY)) \(Int(sb.width)) \(Int(sb.height))")
+        key("z", code: 6, flags: .command)
+        key("z", code: 6, flags: .command)
+        expect(count() == n53, "모양 시험 되돌리기")
+
+        // 크기 비교 그림: Skitch 보통 크기 화살표(길이 약 224pt)와 같은 길이·방향, 사각형·마커·하이라이터·글 3단계
+        let o = pt(0.30, 0.30)
+        func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: o.x + x * ps, y: o.y + y * ps) }
+        let base = count()
+        let wDefault = Palette.strokeWidths[Palette.defaultSizeIndex] * ps
+        let sizeShapes: [Annotation] = [
+            Annotation(shape: .arrow(p(0, 0), p(200, 101)), color: Palette.colors[0], width: wDefault),
+            Annotation(shape: .rectangle(CGRect(origin: p(240, 0), size: CGSize(width: 200 * ps, height: 150 * ps))), color: Palette.colors[0], width: wDefault),
+            Annotation(shape: .marker([p(0, 150), p(60, 190), p(120, 150), p(180, 190)]), color: Palette.colors[0], width: wDefault),
+            Annotation(shape: .highlighter([p(0, 220), p(200, 220)]), color: Palette.colors[0], width: wDefault),
+        ] + [0, 2, 4].enumerated().map { n, i in
+            Annotation(shape: .text(p(240 + CGFloat(n) * 90, 170), "Ab", Palette.fontSizes[i] * ps, nil), color: Palette.colors[0], width: wDefault)
+        }
+        for a in sizeShapes { canvas.paste(annotation: a) }
+        canvas.clearSelection()
+        canvas.scrollToVisible(CGRect(p1: canvas.toView(p(-20, -20)), p2: canvas.toView(p(560, 300))))
+        pump(0.1)
+        snapshot("size-compare")
+        let sbox = CGRect(p1: canvas.toView(p(-20 + 12, -20 + 12)), p2: canvas.toView(p(560 + 12, 300 + 12))).offsetBy(dx: frameInWindow(canvas).minX, dy: frameInWindow(canvas).minY)
+        print("     자르기 \(Int(sbox.minX)) \(Int(sbox.minY)) \(Int(sbox.width)) \(Int(sbox.height))")
+        for _ in 0..<sizeShapes.count where count() > base { key("z", code: 6, flags: .command) }
+        expect(count() == base, "크기 비교 그림 되돌리기")
         canvas.zoom = nil
         tool(.arrow)
 

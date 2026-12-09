@@ -38,20 +38,25 @@ enum StampArt {
         drawGlyph(kind, center: c, radius: r * 0.62, color: color)
     }
 
-    /// 원 가장자리에서 tip 까지 뾰족한 꼬리. 너무 가까우면 nil.
+    /// Skitch 2.9 꼬리: 원 가운데에서 tip 쪽으로 곧게 뻗는 두툼한 띠 끝을 뾰족하게 깎은 오각형(홈플레이트 꼴).
+    /// 잰 값(색 테두리 바깥 반지름 R 기준): 띠 폭 1.15R, 끝 뾰족한 부분 길이 0.45R. 너무 가까우면 nil.
     static func tailPath(center c: CGPoint, radius r: CGFloat, tip: CGPoint) -> NSBezierPath? {
         let dx = tip.x - c.x, dy = tip.y - c.y
         let len = (dx * dx + dy * dy).squareRoot()
-        guard len > r * 1.1 else { return nil }
-        let a = atan2(dy, dx), spread: CGFloat = 0.62
-        let p1 = CGPoint(x: c.x + cos(a + spread) * r * 0.9, y: c.y + sin(a + spread) * r * 0.9)
-        let p2 = CGPoint(x: c.x + cos(a - spread) * r * 0.9, y: c.y + sin(a - spread) * r * 0.9)
+        let ringR = r * StampTail.ringFactor
+        guard len > ringR * StampTail.minLengthFactor else { return nil }
+        let ux = dx / len, uy = dy / len, nx = -uy, ny = ux
+        let half = ringR * StampTail.halfWidthFactor
+        let shoulder = max(len - ringR * StampTail.pointFactor, ringR * 0.8)
+        func pt(_ u: CGFloat, _ v: CGFloat) -> CGPoint { CGPoint(x: c.x + ux * u + nx * v, y: c.y + uy * u + ny * v) }
         let path = NSBezierPath()
-        path.move(to: p1)
+        path.move(to: pt(0, half))
+        path.line(to: pt(shoulder, half))
         path.line(to: tip)
-        path.line(to: p2)
+        path.line(to: pt(shoulder, -half))
+        path.line(to: pt(0, -half))
         path.close()
-        path.lineJoinStyle = .round
+        path.lineJoinStyle = .miter
         return path
     }
 
@@ -147,12 +152,16 @@ enum IconArt {
         case .stamp:
             StampArt.drawTagIcon(stamp, in: r, tint: nil, fg: fg)
         case .pixelate:
-            let cell: CGFloat = 6
-            for i in 0..<3 { for j in 0..<3 where (i + j) % 2 == 0 {
-                NSBezierPath(rect: CGRect(x: cx - 9 + CGFloat(i) * cell, y: cy - 9 + CGFloat(j) * cell, width: cell, height: cell)).fill()
-            } }
-            let frame = NSBezierPath(rect: CGRect(x: cx - 9, y: cy - 9, width: 18, height: 18))
-            frame.lineWidth = 1.5; frame.stroke()
+            // 모자이크: 진하기가 다른 네모 칸 4×4(흐리게 뭉갠 사진처럼 보이게)
+            let n = MosaicIcon.shades.count, cell = MosaicIcon.size / CGFloat(n)
+            let x0 = cx - MosaicIcon.size / 2, y0 = cy - MosaicIcon.size / 2
+            for (j, row) in MosaicIcon.shades.enumerated() {
+                for (i, a) in row.enumerated() {
+                    fg.withAlphaComponent(a).setFill()
+                    NSBezierPath(rect: CGRect(x: x0 + CGFloat(i) * cell + 0.4, y: y0 + CGFloat(j) * cell + 0.4,
+                                              width: cell - 0.8, height: cell - 0.8)).fill()
+                }
+            }
         case .crop:
             crop(cx: cx, cy: cy)
         }
@@ -253,7 +262,8 @@ enum IconArt {
     static func sizeWell(index: Int, in r: CGRect) {
         let c = CGPoint(x: r.midX, y: r.midY)
         colorWell(NSColor(white: 0.97, alpha: 1), in: r)
-        slash(index: index, center: c, color: NSColor(white: 0.33, alpha: 1), length: 6)
+        // Skitch: 사선 양 끝이 바깥 원 테두리에 닿지 않고 안쪽으로 떨어져 있다.
+        slash(index: index, center: c, color: NSColor(white: 0.33, alpha: 1), length: SizeIcon.slashHalf)
     }
 
     /// 굵기 하위 열 항목: 점점 굵어지는 사선.
@@ -350,4 +360,33 @@ class DrawnButton: NSButton {
         guard let window else { return super.accessibilityFrame() }
         return window.convertToScreen(convert(bounds, to: nil))
     }
+}
+
+/// 스탬프 꼬리 치수(Skitch 2.9 캡처를 잰 값, SPEC §1-3).
+enum StampTail {
+    /// 색 테두리 바깥 반지름 / 스탬프 반지름.
+    static let ringFactor: CGFloat = 0.88
+    /// 띠 반폭 / 색 테두리 반지름(잰 값 0.575).
+    static let halfWidthFactor: CGFloat = 0.575
+    /// 끝 뾰족한 부분 길이 / 색 테두리 반지름(잰 값 0.45).
+    static let pointFactor: CGFloat = 0.45
+    /// 이보다 짧으면 꼬리를 그리지 않는다.
+    static let minLengthFactor: CGFloat = 1.2
+}
+
+/// 모자이크 도구 아이콘 칸 진하기.
+enum MosaicIcon {
+    static let size: CGFloat = 22
+    static let shades: [[CGFloat]] = [
+        [1.0, 0.6, 0.85, 0.5],
+        [0.55, 0.95, 0.5, 0.8],
+        [0.9, 0.5, 1.0, 0.6],
+        [0.5, 0.8, 0.55, 1.0],
+    ]
+}
+
+/// 굵기 단추 아이콘.
+enum SizeIcon {
+    /// 사선 반 길이(가로·세로 성분). 흰 원 안쪽 반지름보다 넉넉히 짧게.
+    static let slashHalf: CGFloat = 4.2
 }

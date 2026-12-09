@@ -22,6 +22,13 @@ struct Annotation {
     var color: NSColor
     /// 선 굵기(픽셀)
     var width: CGFloat
+    /// 스탬프 옆 검은 띠에 쓴 글(스탬프만, 없으면 nil).
+    var stampText: String? = nil
+
+    var isStamp: Bool {
+        if case .stamp = shape { return true }
+        return false
+    }
 
     var isText: Bool {
         if case .text = shape { return true }
@@ -38,7 +45,7 @@ struct Annotation {
         case let .rectangle(r), let .roundedRectangle(r), let .ellipse(r):
             return r.standardized.insetBy(dx: -width, dy: -width)
         case let .marker(pts):
-            return CGRect(points: pts).insetBy(dx: -width, dy: -width)
+            return CGRect(points: pts).insetBy(dx: -Marker.width(width), dy: -Marker.width(width))
         case let .highlighter(pts):
             let w = Highlighter.width(width)
             return CGRect(points: pts).insetBy(dx: -w, dy: -w)
@@ -47,6 +54,7 @@ struct Annotation {
         case let .stamp(_, c, r, tip):
             var rect = CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2)
             if let tip { rect = rect.union(CGRect(origin: tip, size: .zero)) }
+            if let t = stampText { rect = rect.union(StampLabel.layout(center: c, radius: r, text: t).pill) }
             return rect.insetBy(dx: -r * 0.12, dy: -r * 0.12)
         case let .pixelate(r):
             return r.standardized
@@ -83,11 +91,12 @@ struct Annotation {
             let scale = tol / min(r.width / 2, r.height / 2)
             return abs(d - 1) <= max(scale, 0.05)
         case let .marker(pts):
-            return pts.polylineDistance(to: p) <= tol
+            return pts.polylineDistance(to: p) <= tolerance + Marker.width(width) / 2
         case let .highlighter(pts):
             return pts.polylineDistance(to: p) <= tolerance + Highlighter.width(width) / 2
         case let .stamp(_, c, r, tip):
             if p.distance(to: c) <= r + tolerance { return true }
+            if let t = stampText, StampLabel.layout(center: c, radius: r, text: t).pill.insetBy(dx: -tolerance, dy: -tolerance).contains(p) { return true }
             if let tip { return p.distance(toSegment: c, tip) <= tolerance + r * 0.3 }
             return false
         case .text, .pixelate:
@@ -147,37 +156,54 @@ extension Shape {
 // MARK: - 그리기
 
 enum Arrow {
-    static func headHalfWidth(_ w: CGFloat) -> CGFloat { w * 1.9 + 4 }
-    static func headLength(_ w: CGFloat) -> CGFloat { w * 3.4 + 8 }
+    // Skitch 2.9 "보통" 크기(선 굵기 w = 3pt)에서 잰 값(SPEC §1-4): 머리 길이 40pt, 머리 폭 37.5pt,
+    // 머리 쪽 몸통 폭 16pt, 꼬리 폭 2.5pt. 머리 크기는 화살표 길이와 상관없이 같다.
+    static let headLengthFactor: CGFloat = 13.3
+    static let headHalfFactor: CGFloat = 6.25
+    static let neckHalfFactor: CGFloat = 2.67
+    static let tailHalfFactor: CGFloat = 0.42
+    /// 몸통이 굵어지는 곡선(꼬리 0 → 목 1 에서 폭 비율 = u^지수). 잰 폭에 맞춘 값.
+    static let shaftExponent: CGFloat = 1.5
+    /// 화살표가 이보다 짧으면(머리 길이의 배수) 머리·몸통을 함께 줄인다.
+    static let minLengthHeads: CGFloat = 2.5
+    static let shaftSamples = 16
 
-    /// 꼬리는 가늘고 머리 쪽으로 굵어지는 화살표 다각형.
+    static func headHalfWidth(_ w: CGFloat) -> CGFloat { w * headHalfFactor }
+    static func headLength(_ w: CGFloat) -> CGFloat { w * headLengthFactor }
+
+    /// 꼬리는 가늘고 머리 쪽으로 점점 굵어지는 쐐기 몸통 + 큰 삼각형 머리.
     static func path(from a: CGPoint, to b: CGPoint, width w: CGFloat) -> NSBezierPath {
         let dx = b.x - a.x, dy = b.y - a.y
         let len = max((dx * dx + dy * dy).squareRoot(), 0.001)
         let ux = dx / len, uy = dy / len
         let nx = -uy, ny = ux
-        let headLen = min(headLength(w), len * 0.7)
-        let headHalf = min(headHalfWidth(w), max(headLen * 0.75, w))
-        let tailHalf = max(w * 0.18, 0.75)
-        let neckHalf = max(w * 0.55, 1.2)
-        let neck = CGPoint(x: b.x - ux * headLen, y: b.y - uy * headLen)
-        func pt(_ base: CGPoint, _ side: CGFloat) -> CGPoint { CGPoint(x: base.x + nx * side, y: base.y + ny * side) }
+        let k = min(1, len / (headLength(w) * minLengthHeads))
+        let headLen = headLength(w) * k, headHalf = headHalfWidth(w) * k
+        let neckHalf = w * neckHalfFactor * k, tailHalf = w * tailHalfFactor * k
+        let shaftLen = len - headLen
+        func pt(_ u: CGFloat, _ side: CGFloat) -> CGPoint { CGPoint(x: a.x + ux * u + nx * side, y: a.y + uy * u + ny * side) }
+        func half(_ t: CGFloat) -> CGFloat { tailHalf + (neckHalf - tailHalf) * pow(t, shaftExponent) }
         let path = NSBezierPath()
-        path.move(to: pt(a, tailHalf))
-        path.line(to: pt(neck, neckHalf))
-        path.line(to: pt(neck, headHalf))
+        path.move(to: pt(0, tailHalf))
+        for i in 1...shaftSamples { let t = CGFloat(i) / CGFloat(shaftSamples); path.line(to: pt(shaftLen * t, half(t))) }
+        path.line(to: pt(shaftLen, headHalf))
         path.line(to: b)
-        path.line(to: pt(neck, -headHalf))
-        path.line(to: pt(neck, -neckHalf))
-        path.line(to: pt(a, -tailHalf))
+        path.line(to: pt(shaftLen, -headHalf))
+        for i in stride(from: shaftSamples, through: 0, by: -1) { let t = CGFloat(i) / CGFloat(shaftSamples); path.line(to: pt(shaftLen * t, -half(t))) }
         path.close()
-        path.lineJoinStyle = .round
+        path.lineJoinStyle = .miter
         return path
     }
 }
 
 enum Highlighter {
-    static func width(_ w: CGFloat) -> CGFloat { w * 3 + 8 }
+    /// Skitch "보통"(w 3pt)에서 하이라이터 폭 7pt.
+    static func width(_ w: CGFloat) -> CGFloat { w * 7 / 3 }
+}
+
+enum Marker {
+    /// Skitch "보통"(w 3pt)에서 마커 굵기 약 3.8pt.
+    static func width(_ w: CGFloat) -> CGFloat { w * 1.27 }
 }
 
 enum TextStyle {
@@ -212,7 +238,7 @@ enum TextStyle {
     }
 }
 
-/// 흰 테두리와 그림자. 모든 주석이 같은 느낌을 갖게 한다.
+/// 주석 그림자(글·마커 등).
 private func withShadow(_ scale: CGFloat, _ body: () -> Void) {
     NSGraphicsContext.saveGraphicsState()
     let shadow = NSShadow()
@@ -224,47 +250,62 @@ private func withShadow(_ scale: CGFloat, _ body: () -> Void) {
     NSGraphicsContext.restoreGraphicsState()
 }
 
+/// 화살표 그림자. Skitch 2.9 에서 잰 값: 아래로 약 2pt, 4pt 안에서 사라짐, 가장자리에서 약 28% 어두워짐.
+private func withArrowShadow(_ scale: CGFloat, _ body: () -> Void) {
+    NSGraphicsContext.saveGraphicsState()
+    let shadow = NSShadow()
+    shadow.shadowColor = NSColor.black.withAlphaComponent(ShapeStyle.arrowShadowAlpha)
+    shadow.shadowBlurRadius = ShapeStyle.arrowShadowBlur * scale
+    shadow.shadowOffset = NSSize(width: 0, height: -ShapeStyle.arrowShadowOffset * scale)
+    shadow.set()
+    body()
+    NSGraphicsContext.restoreGraphicsState()
+}
+
+/// 도형 모양 값. Skitch 2.9 캡처를 재서 정했다(SPEC §1-3).
+enum ShapeStyle {
+    static let arrowShadowAlpha: CGFloat = 0.42
+    static let arrowShadowBlur: CGFloat = 3
+    static let arrowShadowOffset: CGFloat = 2
+
+    static func roundedRadius(_ r: CGRect, width: CGFloat, pixelScale: CGFloat) -> CGFloat {
+        min(min(r.width, r.height) * 0.25, 14 * pixelScale + width)
+    }
+}
+
 extension Annotation {
     /// 뒤집힌(왼쪽 위 원점) 현재 그래픽 문맥에 이미지 픽셀 좌표로 그린다.
     /// - pixelScale: 1포인트당 픽셀 수(레티나 캡처는 2). 그림자·테두리 굵기에 쓴다.
-    func draw(pixelated: NSImage?, imageSize: CGSize, pixelScale: CGFloat) {
-        let outline = max(1.5 * pixelScale, width * 0.3)
+    /// - shadow: false 면 화살표 그림자를 뺀다(Skitch 는 고른 화살표의 그림자를 감춘다).
+    /// - stampTextVisible: false 면 스탬프 띠의 글만 빼고 그린다(그 자리에 입력 칸이 있을 때).
+    func draw(pixelated: NSImage?, imageSize: CGSize, pixelScale: CGFloat, shadow: Bool = true, stampTextVisible: Bool = true) {
         switch shape {
         case let .arrow(a, b):
+            // Skitch: 흰 테두리 없이 그림자만
             let path = Arrow.path(from: a, to: b, width: width)
-            withShadow(pixelScale) {
-                NSColor.white.setStroke()
-                path.lineWidth = outline * 2
-                path.stroke()
+            if shadow {
+                withArrowShadow(pixelScale) { color.setFill(); path.fill() }
             }
             color.setFill()
             path.fill()
 
-        case let .line(a, b):
-            let path = NSBezierPath()
-            path.move(to: a); path.line(to: b)
-            strokeWithOutline(path, outline: outline, scale: pixelScale)
-
-        case let .rectangle(r):
-            strokeWithOutline(NSBezierPath(rect: r.standardized), outline: outline, scale: pixelScale)
-
-        case let .roundedRectangle(r):
-            let r = r.standardized
-            let radius = min(min(r.width, r.height) * 0.25, 14 * pixelScale + width)
-            strokeWithOutline(NSBezierPath(roundedRect: r, xRadius: radius, yRadius: radius), outline: outline, scale: pixelScale)
-
-        case let .ellipse(r):
-            strokeWithOutline(NSBezierPath(ovalIn: r.standardized), outline: outline, scale: pixelScale)
-
-        case let .marker(pts):
-            let path = NSBezierPath.smooth(pts)
-            path.lineWidth = width
+        case .line, .rectangle, .roundedRectangle, .ellipse:
+            // Skitch: 흰 테두리도 그림자도 없는 납작한 선
+            guard let path = outlinePath(pixelScale: pixelScale) else { return }
             path.lineCapStyle = .round
             path.lineJoinStyle = .round
-            withShadow(pixelScale * 0.5) {
-                color.setStroke()
-                path.stroke()
-            }
+            color.setStroke()
+            path.lineWidth = width
+            path.stroke()
+
+        case let .marker(pts):
+            // Skitch: 그림자 없음
+            let path = NSBezierPath.smooth(pts)
+            path.lineWidth = Marker.width(width)
+            path.lineCapStyle = .round
+            path.lineJoinStyle = .round
+            color.setStroke()
+            path.stroke()
 
         case let .highlighter(pts):
             let path = NSBezierPath.smooth(pts)
@@ -285,6 +326,7 @@ extension Annotation {
             TextStyle.attributed(string, color: color, fontSize: fontSize).draw(with: rect, options: TextStyle.layout)
 
         case let .stamp(kind, c, r, tip):
+            if let t = stampText { StampLabel.draw(center: c, radius: r, text: t, showText: stampTextVisible, shadowScale: pixelScale) }
             StampArt.draw(kind, center: c, radius: r, tip: tip, shadowScale: pixelScale)
 
         case let .pixelate(r):
@@ -297,17 +339,20 @@ extension Annotation {
         }
     }
 
-    private func strokeWithOutline(_ path: NSBezierPath, outline: CGFloat, scale: CGFloat) {
-        path.lineCapStyle = .round
-        path.lineJoinStyle = .round
-        withShadow(scale) {
-            NSColor.white.setStroke()
-            path.lineWidth = width + outline * 2
-            path.stroke()
+    /// 모양의 기본 선(그리기와 고른 표시가 함께 쓴다). 화살표는 다각형 외곽.
+    func outlinePath(pixelScale: CGFloat) -> NSBezierPath? {
+        switch shape {
+        case let .arrow(a, b): return Arrow.path(from: a, to: b, width: width)
+        case let .line(a, b):
+            let path = NSBezierPath(); path.move(to: a); path.line(to: b); return path
+        case let .rectangle(r), let .pixelate(r): return NSBezierPath(rect: r.standardized)
+        case let .roundedRectangle(r):
+            let r = r.standardized, radius = ShapeStyle.roundedRadius(r, width: width, pixelScale: pixelScale)
+            return NSBezierPath(roundedRect: r, xRadius: radius, yRadius: radius)
+        case let .ellipse(r): return NSBezierPath(ovalIn: r.standardized)
+        case let .marker(pts), let .highlighter(pts): return NSBezierPath.smooth(pts)
+        case .stamp, .text: return nil
         }
-        color.setStroke()
-        path.lineWidth = width
-        path.stroke()
     }
 
     /// 스탬프 기본 반지름(픽셀).
@@ -427,10 +472,9 @@ extension Annotation {
             let moved = pts.map { CGPoint(x: o.x + ($0.x - o.x) * k, y: o.y + ($0.y - o.y) * k) }
             if case .marker = shape { copy.shape = .marker(moved) } else { copy.shape = .highlighter(moved) }
             copy.width = width * k
-        case let (.stamp(k, c, r, tip), .stampTail):
-            let len = tip.map { max($0.distance(to: c), r * EditStyle.minTailFactor) } ?? r * EditStyle.defaultTailFactor
-            let a = atan2(p.y - c.y, p.x - c.x)
-            copy.shape = .stamp(k, c, r, CGPoint(x: c.x + cos(a) * len, y: c.y + sin(a) * len))
+        case let (.stamp(k, c, r, _), .stampTail):
+            // Skitch: 꼬리 길이는 늘 같고 방향만 바뀐다.
+            copy.shape = .stamp(k, c, r, EditStyle.tailTip(center: c, radius: r, toward: p))
         default:
             break
         }
@@ -438,21 +482,13 @@ extension Annotation {
     }
 
     /// 고른 주석 위에 겹쳐 그리는 파란 선의 모양(이미지 픽셀).
-    var selectionPath: NSBezierPath? {
-        switch shape {
-        case let .arrow(a, b), let .line(a, b):
-            let path = NSBezierPath(); path.move(to: a); path.line(to: b); return path
-        case let .rectangle(r), let .pixelate(r): return NSBezierPath(rect: r.standardized)
-        case let .roundedRectangle(r):
-            let r = r.standardized, rad = min(r.width, r.height) * 0.15
-            return NSBezierPath(roundedRect: r, xRadius: rad, yRadius: rad)
-        case let .ellipse(r): return NSBezierPath(ovalIn: r.standardized)
-        case let .marker(pts), let .highlighter(pts): return NSBezierPath.smooth(pts)
-        case let .stamp(_, c, r, _):
+    /// Skitch: 화살표는 몸통과 머리 외곽 전체, 도형·선·마커는 그 선 위, 스탬프는 둘레 원.
+    func selectionPath(pixelScale: CGFloat) -> NSBezierPath? {
+        if case let .stamp(_, c, r, _) = shape {
             let rr = r * EditStyle.ringFactor
             return NSBezierPath(ovalIn: CGRect(x: c.x - rr, y: c.y - rr, width: rr * 2, height: rr * 2))
-        case .text: return nil
         }
+        return outlinePath(pixelScale: pixelScale)
     }
 }
 
@@ -463,11 +499,17 @@ enum EditStyle {
     static let minScale: CGFloat = 0.1
     /// 스탬프 둘레 원 반지름(스탬프 반지름의 배수, Skitch 80pt / 32pt).
     static let ringFactor: CGFloat = 2.5
-    /// 꼬리가 없던 스탬프에 새로 붙이는 꼬리 길이(반지름 배수).
-    static let defaultTailFactor: CGFloat = 1.5
+    /// 꼬리가 없던 스탬프에 새로 붙이는 꼬리 길이(반지름 배수). Skitch 꼬리 끝 = 색 테두리 반지름의 1.83배 ≈ 1.6r.
+    static let defaultTailFactor: CGFloat = 1.6
     static let minTailFactor: CGFloat = 1.2
     /// 꼬리 없는 스탬프의 둘레 점 방향(오른쪽 아래 45도).
     static let defaultTailAngle: CGFloat = .pi / 4
+
+    /// 정해진 길이의 꼬리 끝(p 쪽 방향).
+    static func tailTip(center c: CGPoint, radius r: CGFloat, toward p: CGPoint) -> CGPoint {
+        let a = atan2(p.y - c.y, p.x - c.x), len = r * defaultTailFactor
+        return CGPoint(x: c.x + cos(a) * len, y: c.y + sin(a) * len)
+    }
 
     /// 스탬프 둘레 원 위 손잡이: 꼬리 방향.
     static func ringPoint(center c: CGPoint, radius r: CGFloat, tip: CGPoint?) -> CGPoint {
@@ -493,5 +535,57 @@ enum EditStyle {
             n = CGRect(x: h.x < 0 ? r.maxX - side : r.minX, y: h.y < 0 ? r.maxY - side : r.minY, width: side, height: side)
         }
         return n
+    }
+}
+
+// MARK: - 스탬프 옆 글 띠
+
+/// Skitch 스탬프 글: 스탬프 오른쪽에 붙는 검은 알약 띠와 흰 글자.
+/// 사용자가 보낸 Skitch 화면에서 잰 비율(R = 색 테두리 바깥 반지름): 띠 바깥 높이 1.33R(흰 테두리 0.08R 포함),
+/// 띠 세로 가운데 = 스탬프 가운데, 글 시작 = 가운데에서 1.55R, 글자 높이 약 0.6R. 오른쪽 여백은 [추정].
+enum StampLabel {
+    static let heightFactor: CGFloat = 1.33
+    static let borderFactor: CGFloat = 0.08
+    static let textStartFactor: CGFloat = 1.55
+    static let fontFactor: CGFloat = 0.6
+    static let rightPadFactor: CGFloat = 0.9
+    static let fill = NSColor(srgbRed: 0.02, green: 0.024, blue: 0.031, alpha: 1)
+
+    static func font(radius r: CGFloat) -> NSFont {
+        NSFont.systemFont(ofSize: r * StampTail.ringFactor * fontFactor, weight: .medium)
+    }
+
+    static func attributed(_ text: String, radius r: CGFloat) -> NSAttributedString {
+        NSAttributedString(string: text, attributes: [.font: font(radius: r), .foregroundColor: NSColor.white])
+    }
+
+    /// 띠(바깥, 흰 테두리 포함)와 글 자리(이미지 픽셀).
+    static func layout(center c: CGPoint, radius r: CGFloat, text: String) -> (pill: CGRect, textRect: CGRect) {
+        let R = r * StampTail.ringFactor
+        let h = R * heightFactor
+        let size = attributed(text.isEmpty ? " " : text, radius: r).size()
+        let textX = c.x + R * textStartFactor
+        let right = textX + ceil(size.width) + R * rightPadFactor
+        let pill = CGRect(x: c.x, y: c.y - h / 2, width: right - c.x, height: h)
+        let textRect = CGRect(x: textX, y: c.y - size.height / 2, width: ceil(size.width), height: size.height)
+        return (pill, textRect)
+    }
+
+    static func draw(center c: CGPoint, radius r: CGFloat, text: String, showText: Bool, shadowScale: CGFloat) {
+        let (pill, textRect) = layout(center: c, radius: r, text: text)
+        let R = r * StampTail.ringFactor, border = R * borderFactor
+        NSGraphicsContext.saveGraphicsState()
+        let shadow = NSShadow()
+        shadow.shadowColor = NSColor.black.withAlphaComponent(0.4)
+        shadow.shadowBlurRadius = max(r * 0.1, 2 * shadowScale)
+        shadow.shadowOffset = NSSize(width: 0, height: -max(r * 0.06, 1.5 * shadowScale))
+        shadow.set()
+        NSColor.white.setFill()
+        NSBezierPath(roundedRect: pill, xRadius: pill.height / 2, yRadius: pill.height / 2).fill()
+        NSGraphicsContext.restoreGraphicsState()
+        let inner = pill.insetBy(dx: border, dy: border)
+        fill.setFill()
+        NSBezierPath(roundedRect: inner, xRadius: inner.height / 2, yRadius: inner.height / 2).fill()
+        if showText { attributed(text, radius: r).draw(at: textRect.origin) }
     }
 }

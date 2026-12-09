@@ -72,6 +72,8 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
         canvas.onOpenImage = { [weak self] url in self?.onOpenImage?(url) }
         canvas.onZoomChange = { [weak self] in self?.updateBottomBar() }
         canvas.onEscape = { [weak self] in self?.column.closeSub(animated: true) }
+        // Skitch: 하위 열이 열린 채 캔버스를 누르면 하위 열만 닫고 그 누름으로는 아무것도 하지 않는다.
+        canvas.onMouseDownIntercept = { [weak self] in self?.column.closeSubForOutsideClick() ?? false }
         canvas.onToolChange = { [weak self] in self?.toolDidChange() }
         canvas.onCropChange = { [weak self] in self?.updateCropStrip() }
         canvas.onCropCommand = { [weak self] apply in apply ? self?.finishCrop(apply: true) : self?.finishCrop(apply: false) }

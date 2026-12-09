@@ -2,7 +2,9 @@
 
 화면을 찍고 바로 화살표·글자·도형·모자이크·스탬프를 얹어 공유하는 맥용 주석 도구다.
 Skitch 가 인텔 전용(x86_64)이라 Rosetta 가 빠지는 macOS 28 에서 열리지 않게 되어, 같은 쓰임새의 앱을 새로 만들었다.
-Skitch 의 코드·그림·문구는 쓰지 않았다. 이름, 아이콘, 스탬프는 모두 새로 만들었다. 에버노트 연동은 넣지 않았다.
+Skitch 의 코드·그림·문구는 쓰지 않았다(버튼 이름 같은 흔한 낱말 빼고). 이름, 아이콘, 스탬프는 모두 새로 만들었다. 에버노트 연동은 넣지 않았다.
+
+> Snapmark 는 Skitch, Evernote 와 관계없는 독립 프로젝트다. Skitch 와 Evernote 는 각 소유자의 상표다.
 
 ## 설치
 
@@ -52,10 +54,13 @@ scripts/build-app.sh --install     # 빌드 → dist/Snapmark.app, dist/Snapmark
 
 ```bash
 swift build                                   # 디버그 빌드
-.build/debug/Snapmark --render-test in.png out.png   # 화면 없이 모든 주석 그리기·내보내기 검사
-.build/debug/Snapmark --ui-test in.png outdir        # 실제 창에 마우스·키 이벤트를 보내 16개 항목 검사, 단계별 창 캡처
+.build/debug/Snapmark --make-sample sample.png 3024        # 시험용 가짜 화면(글자 없는 창·그림)을 그린다
+.build/debug/Snapmark --render-test sample.png out.png      # 화면 없이 모든 주석 그리기·내보내기 검사
+.build/debug/Snapmark --ui-test sample.png outdir           # 실제 창에 마우스·키 이벤트를 보내 142건 검사, 단계별 창 캡처
 scripts/build-app.sh                          # 유니버설 .app 과 배포용 zip
 ```
+시험·README 스크린샷에는 `--make-sample` 이미지를 쓴다. 실제 화면을 찍어 쓰면 작업 중인 내용이 그대로 드러난다.
+
 
 | 파일 | 내용 |
 |---|---|
@@ -72,3 +77,7 @@ scripts/build-app.sh                          # 유니버설 .app 과 배포용 
 - 에버노트 로그인·동기화·공유 링크
 - PDF 여러 쪽 주석(Skitch 유료 기능)
 - 예전 Skitch 문서 가져오기, 웹 스냅, 카메라 사진
+
+## 라이선스
+
+MIT. [LICENSE](LICENSE) 를 본다.

@@ -114,11 +114,83 @@ enum CommandLineMode {
         guard let img = ctx.makeImage(), let data = Renderer.data(img, format: .png, pixelScale: 1) else { return 1 }
         do { try data.write(to: URL(fileURLWithPath: output)); return 0 } catch { return 1 }
     }
+
+    /// --make-sample <출력.png> <가로 픽셀>: 시험·스크린샷용 가짜 화면을 그린다.
+    /// 실제 화면을 찍으면 작업 중인 내용이 드러나므로, 글자 없이 막대와 도형만 있는 화면을 쓴다.
+    static func makeSample(output: String, width: Int) -> Int32 {
+        let w = max(width, 400), h = w * 1964 / 3024
+        guard let ctx = Renderer.makeContext(width: w, height: h) else { return 1 }
+        let W = CGFloat(w), H = CGFloat(h), u = W / 1512
+        ctx.translateBy(x: 0, y: H)
+        ctx.scaleBy(x: 1, y: -1)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
+        func c(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ a: CGFloat = 1) -> NSColor { NSColor(srgbRed: r, green: g, blue: b, alpha: a) }
+        func box(_ r: CGRect, _ col: NSColor, _ rad: CGFloat = 0) {
+            col.setFill(); NSBezierPath(roundedRect: r, xRadius: rad * u, yRadius: rad * u).fill()
+        }
+        func R(_ x: CGFloat, _ y: CGFloat, _ ww: CGFloat, _ hh: CGFloat) -> CGRect { CGRect(x: x * u, y: y * u, width: ww * u, height: hh * u) }
+
+        // 바탕화면과 메뉴 막대
+        NSGradient(colors: [c(0.98, 0.62, 0.45), c(0.55, 0.36, 0.78), c(0.18, 0.30, 0.62)])!
+            .draw(in: CGRect(x: 0, y: 0, width: W, height: H), angle: -70)
+        box(R(0, 0, 1512, 24), c(1, 1, 1, 0.35))
+        for (i, ww) in [40, 56, 48, 44].enumerated() { box(R(52 + CGFloat(i) * 72, 8, CGFloat(ww), 8), c(0.15, 0.15, 0.2, 0.55), 4) }
+
+        // 창 하나: 제목 막대, 옆 목록, 본문
+        let win = R(150, 90, 1000, 640)
+        NSGraphicsContext.saveGraphicsState()
+        let sh = NSShadow(); sh.shadowColor = c(0, 0, 0, 0.35); sh.shadowBlurRadius = 30 * u; sh.shadowOffset = NSSize(width: 0, height: -10 * u); sh.set()
+        box(win, c(0.97, 0.97, 0.98), 12)
+        NSGraphicsContext.restoreGraphicsState()
+        box(R(150, 90, 1000, 44), c(0.92, 0.92, 0.94), 12)
+        box(R(150, 120, 1000, 14), c(0.92, 0.92, 0.94))
+        for (i, col) in [c(1, 0.37, 0.34), c(1, 0.74, 0.18), c(0.16, 0.79, 0.25)].enumerated() {
+            col.setFill(); NSBezierPath(ovalIn: R(168 + CGFloat(i) * 20, 106, 12, 12)).fill()
+        }
+        box(R(520, 106, 260, 12), c(0.6, 0.6, 0.65, 0.6), 6)
+        box(R(150, 134, 230, 596), c(0.93, 0.94, 0.96))
+        for i in 0..<9 {
+            let y = 160 + CGFloat(i) * 40
+            if i == 2 { box(R(162, y - 8, 206, 30), c(0.25, 0.48, 0.95, 0.9), 6) }
+            box(R(178, y, 18, 14), i == 2 ? c(1, 1, 1) : c(0.45, 0.55, 0.75), 3)
+            box(R(206, y + 2, CGFloat([120, 90, 140, 100, 80, 130, 110, 70, 95][i]), 10), i == 2 ? c(1, 1, 1, 0.9) : c(0.55, 0.57, 0.62, 0.7), 5)
+        }
+        // 본문: 제목, 글 줄, 그림 카드 세 장, 그래프
+        box(R(410, 166, 300, 22), c(0.2, 0.22, 0.28), 6)
+        for i in 0..<4 { box(R(410, 206 + CGFloat(i) * 22, CGFloat([680, 640, 700, 420][i]), 10), c(0.62, 0.64, 0.68, 0.8), 5) }
+        let cards: [(NSColor, NSColor)] = [(c(0.55, 0.80, 0.95), c(0.30, 0.62, 0.40)), (c(1.0, 0.85, 0.55), c(0.92, 0.45, 0.30)), (c(0.80, 0.75, 0.98), c(0.40, 0.35, 0.80))]
+        for (i, (sky, hill)) in cards.enumerated() {
+            let r = R(410 + CGFloat(i) * 240, 320, 220, 150)
+            box(r, sky, 10)
+            let p = NSBezierPath()
+            p.move(to: CGPoint(x: r.minX, y: r.maxY)); p.line(to: CGPoint(x: r.minX + r.width * 0.35, y: r.minY + r.height * 0.45))
+            p.line(to: CGPoint(x: r.minX + r.width * 0.6, y: r.minY + r.height * 0.7)); p.line(to: CGPoint(x: r.minX + r.width * 0.8, y: r.minY + r.height * 0.5))
+            p.line(to: CGPoint(x: r.maxX, y: r.maxY)); p.close()
+            NSGraphicsContext.saveGraphicsState(); NSBezierPath(roundedRect: r, xRadius: 10 * u, yRadius: 10 * u).addClip(); hill.setFill(); p.fill(); NSGraphicsContext.restoreGraphicsState()
+            c(1, 1, 1, 0.9).setFill(); NSBezierPath(ovalIn: CGRect(x: r.maxX - 50 * u, y: r.minY + 20 * u, width: 26 * u, height: 26 * u)).fill()
+            box(R(410 + CGFloat(i) * 240, 482, 150, 10), c(0.55, 0.57, 0.62, 0.7), 5)
+        }
+        for i in 0..<12 {
+            let hh = CGFloat([60, 90, 75, 120, 100, 140, 110, 160, 130, 150, 170, 145][i])
+            box(R(410 + CGFloat(i) * 56, 700 - hh, 36, hh), c(0.25, 0.48, 0.95, 0.35 + CGFloat(i) * 0.05), 4)
+        }
+
+        // 아래 독
+        box(R(456, 890, 600, 64), c(1, 1, 1, 0.35), 18)
+        let dock = [c(0.25, 0.48, 0.95), c(0.95, 0.35, 0.40), c(0.20, 0.75, 0.50), c(1.0, 0.70, 0.20), c(0.55, 0.40, 0.90), c(0.20, 0.70, 0.85), c(0.95, 0.55, 0.25), c(0.45, 0.45, 0.50)]
+        for (i, col) in dock.enumerated() { box(R(476 + CGFloat(i) * 72, 898, 48, 48), col, 12) }
+
+        NSGraphicsContext.restoreGraphicsState()
+        guard let img = ctx.makeImage(), let data = Renderer.data(img, format: .png, pixelScale: 1) else { return 1 }
+        do { try data.write(to: URL(fileURLWithPath: output)); return 0 } catch { return 1 }
+    }
 }
 
 enum CommandLineFlag: String {
     case renderTest = "--render-test"
     case makeIcon = "--make-icon"
+    case makeSample = "--make-sample"
     case uiTest = "--ui-test"
 }
 
@@ -127,6 +199,7 @@ if args.count >= 4, let flag = CommandLineFlag(rawValue: args[1]) {
     switch flag {
     case .renderTest: exit(CommandLineMode.renderTest(input: args[2], output: args[3]))
     case .makeIcon: exit(CommandLineMode.makeIcon(output: args[2], size: Int(args[3]) ?? 1024))
+    case .makeSample: exit(CommandLineMode.makeSample(output: args[2], width: Int(args[3]) ?? 3024))
     case .uiTest: break
     }
 }

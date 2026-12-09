@@ -20,7 +20,7 @@ enum CommandLineMode {
             Annotation(shape: .line(CGPoint(x: w * 0.4, y: h * 0.9), CGPoint(x: w * 0.9, y: h * 0.6)), color: c[1], width: sw),
             Annotation(shape: .marker((0..<30).map { i in CGPoint(x: w * (0.4 + CGFloat(i) * 0.01), y: h * (0.75 + 0.05 * sin(CGFloat(i) / 3))) }), color: c[6], width: sw),
             Annotation(shape: .highlighter([CGPoint(x: w * 0.1, y: h * 0.85), CGPoint(x: w * 0.35, y: h * 0.85)]), color: c[2], width: sw),
-            Annotation(shape: .text(CGPoint(x: w * 0.5, y: h * 0.52), "여기를 고쳐 주세요!", Palette.fontSizes[3] * scale), color: c[0], width: sw),
+            Annotation(shape: .text(CGPoint(x: w * 0.5, y: h * 0.52), "여기를 고쳐 주세요!", Palette.fontSizes[3] * scale, nil), color: c[0], width: sw),
             Annotation(shape: .stamp(.approved, CGPoint(x: w * 0.75, y: h * 0.85), Annotation.stampRadius(pixelScale: scale), nil), color: c[0], width: sw),
             Annotation(shape: .stamp(.question, CGPoint(x: w * 0.9, y: h * 0.7), Annotation.stampRadius(pixelScale: scale), CGPoint(x: w * 0.97, y: h * 0.8)), color: c[0], width: sw),
         ]

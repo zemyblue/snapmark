@@ -60,7 +60,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func application(_ application: NSApplication, open urls: [URL]) {
         openedFilesAtLaunch = true
-        urls.forEach { openImage(url: $0) }
+        // 창은 하나만 쓰므로 첫 이미지만 연다.
+        urls.first.map { openImage(url: $0) }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -143,10 +144,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func openDocument(_ sender: Any?) {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.image, .pdf]
-        panel.allowsMultipleSelection = true
+        panel.allowsMultipleSelection = false
         NSApp.activate(ignoringOtherApps: true)
         guard panel.runModal() == .OK else { return }
-        panel.urls.forEach { openImage(url: $0) }
+        panel.url.map { openImage(url: $0) }
     }
 
     @objc func newFromClipboard(_ sender: Any?) {
@@ -163,7 +164,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let w = Int(WindowLayout.defaultSize.width - ColumnLayout.width - WindowLayout.canvasRightInset)
         let h = Int(WindowLayout.defaultSize.height - WindowLayout.topChrome - WindowLayout.bottomBarHeight)
         guard let img = Renderer.blank(width: w, height: h) else { return }
-        openEditor(image: img, pixelScale: 1, title: AppInfo.blankTitle)
+        openEditor(image: img, pixelScale: 1, title: AppInfo.blankTitle, hasContent: false)
     }
 
     func openImage(url: URL, title: String? = nil) {
@@ -177,14 +178,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         openEditor(image: cg, pixelScale: scale, title: title ?? url.deletingPathExtension().lastPathComponent)
     }
 
+    /// 편집 창은 하나만 쓴다. 창이 있으면 그 창에 이미지를 바꿔 넣고(잃을 내용이 있으면 먼저 묻는다), 없을 때만 새로 만든다.
     @discardableResult
-    func openEditor(image: CGImage, pixelScale: CGFloat, title: String) -> EditorWindowController {
+    func openEditor(image: CGImage, pixelScale: CGFloat, title: String, hasContent: Bool = true) -> EditorWindowController {
+        if let current = (NSApp.keyWindow?.windowController as? EditorWindowController) ?? editors.last {
+            if current.replace(image: image, pixelScale: pixelScale, title: title, hasContent: hasContent) {
+                current.window?.deminiaturize(nil)
+                current.window?.makeKeyAndOrderFront(nil)
+                current.window?.makeFirstResponder(current.canvas)
+                NSApp.activate(ignoringOtherApps: true)
+            }
+            return current
+        }
         let editor = EditorWindowController(image: image, pixelScale: pixelScale, title: title)
+        editor.hasUnkeptContent = hasContent
         editor.onClose = { [weak self] e in self?.editors.removeAll { $0 === e } }
         editor.onOpenImage = { [weak self] url in self?.openImage(url: url) }
-        if let last = editors.last?.window {
-            editor.window?.setFrameTopLeftPoint(CGPoint(x: last.frame.minX + 24, y: last.frame.maxY - 24))
-        }
         editors.append(editor)
         editor.showWindow(nil)
         editor.window?.makeKeyAndOrderFront(nil)

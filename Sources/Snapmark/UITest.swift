@@ -146,6 +146,18 @@ final class UITestRunner {
         print("  📷 \(url.lastPathComponent)")
     }
 
+    /// 스냅샷을 찍고, 고른 주석 둘레(창 왼쪽 위 기준 포인트)를 함께 출력한다. 비교 그림을 자를 때 쓴다.
+    private func snapshotSelection(_ name: String) {
+        snapshot(name)
+        guard let a = canvas.selectedAnnotation else { return }
+        var r = CGRect(p1: canvas.toView(a.bounds.origin), p2: canvas.toView(CGPoint(x: a.bounds.maxX, y: a.bounds.maxY)))
+        for (_, p) in canvas.editHandlePoints() { r = r.union(CGRect(origin: p, size: .zero)) }
+        if let path = a.selectionPath { let b = path.bounds; r = r.union(CGRect(p1: canvas.toView(b.origin), p2: canvas.toView(CGPoint(x: b.maxX, y: b.maxY)))) }
+        let w = frameInWindow(canvas)
+        let crop = r.insetBy(dx: -40, dy: -40).offsetBy(dx: w.minX, dy: w.minY)
+        print("     자르기 \(Int(crop.minX)) \(Int(crop.minY)) \(Int(crop.width)) \(Int(crop.height))")
+    }
+
     /// 창 왼쪽 위 기준 좌표(위가 0).
     private func frameInWindow(_ v: NSView) -> CGRect {
         let r = v.convert(v.bounds, to: nil)
@@ -160,9 +172,12 @@ final class UITestRunner {
 
     // MARK: 시나리오
 
+    /// 이 환경 변수가 있으면 앞으로 나오지 않는다(사용자가 다른 앱을 쓰는 중에 시험할 때).
+    static let backgroundEnvKey = "SNAPMARK_UITEST_BACKGROUND"
+
     private func run() {
         window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        if ProcessInfo.processInfo.environment[Self.backgroundEnvKey] == nil { NSApp.activate(ignoringOtherApps: true) }
         window.makeFirstResponder(canvas)
         window.layoutIfNeeded()
         let pixelW = canvas.imagePixelSize.width, pixelH = canvas.imagePixelSize.height
@@ -264,9 +279,9 @@ final class UITestRunner {
         if let editorView = window.firstResponder as? NSTextView {
             editorView.insertText("안녕 Snapmark", replacementRange: NSRange(location: NSNotFound, length: 0))
             snapshot("typing")
-            key("\r", code: 36)
+            key("\u{1B}", code: 53) // Skitch 처럼 Esc 로 확정
         } else { expect(false, "텍스트 입력 칸에 초점") }
-        if case let .text(_, s, _)? = canvas.state.annotations.last?.shape {
+        if case let .text(_, s, _, _)? = canvas.state.annotations.last?.shape {
             expect(s == "안녕 Snapmark", "글 저장됨: \(s)")
         } else { expect(false, "마지막이 텍스트") }
         expect(count() == 11, "주석 11개")
@@ -310,7 +325,7 @@ final class UITestRunner {
         _ = typeText("여백 글", at: (0.2, 0.5))
         let margin = 40 * canvas.pixelScale
         canvas.expandCanvas(points: 40)
-        if case let .text(o, s, _)? = canvas.state.annotations.last?.shape {
+        if case let .text(o, s, _, _)? = canvas.state.annotations.last?.shape {
             expect(s == "여백 글" && abs(o.x - (pixelW * 0.2 + margin)) < 2, "여백 추가 전에 글 확정, 위치도 함께 이동")
         } else { expect(false, "여백 추가 전에 글 확정") }
         key("z", code: 6, flags: .command)
@@ -319,13 +334,262 @@ final class UITestRunner {
 
         _ = typeText("작은 글", at: (0.2, 0.5))
         canvas.applySize(0)
-        key("\r", code: 36)
-        if case let .text(_, _, fs)? = canvas.state.annotations.last?.shape {
+        key("\u{1B}", code: 53)
+        if case let .text(_, _, fs, _)? = canvas.state.annotations.last?.shape {
             expect(fs == Palette.fontSizes[0] * canvas.pixelScale, "입력 중 크기 변경이 글에 적용")
         } else { expect(false, "작은 글 저장") }
         key("z", code: 6, flags: .command)
         expect(count() == n, "작은 글 되돌리기")
         canvas.applySize(Palette.defaultSizeIndex)
+        tool(.arrow)
+
+        print("5-2. 글 상자 (Skitch: 글에 맞는 폭, Return 줄바꿈, Esc 확정, 손잡이)")
+        func dragView(_ a: CGPoint, _ b: CGPoint) {
+            let p1 = canvas.convert(a, to: nil), p2 = canvas.convert(b, to: nil)
+            mouse(.leftMouseDown, p1)
+            for i in 1...10 {
+                let t = CGFloat(i) / 10
+                mouse(.leftMouseDragged, NSPoint(x: p1.x + (p2.x - p1.x) * t, y: p1.y + (p2.y - p1.y) * t))
+            }
+            mouse(.leftMouseUp, p2)
+        }
+        func mid(_ r: CGRect) -> CGPoint { CGPoint(x: r.midX, y: r.midY) }
+        func lastText() -> (String, CGFloat, CGFloat?)? {
+            if case let .text(_, s, fs, wrap)? = canvas.state.annotations.last?.shape { return (s, fs, wrap) }
+            return nil
+        }
+        let n52 = count()
+        // 비교 그림을 Skitch 와 같은 배율로 찍으려고 100% 로 보고, 쓸 자리로 스크롤한다.
+        func focus(_ fx: CGFloat, _ fy: CGFloat) {
+            let c = canvas.toView(CGPoint(x: pixelW * fx, y: pixelH * fy))
+            canvas.scrollToVisible(CGRect(x: c.x - 150, y: c.y - 120, width: 400, height: 300))
+        }
+        canvas.zoom = 1
+        focus(0.2, 0.5)
+        expect(typeText("Hello world", at: (0.2, 0.5)), "입력 칸 열림")
+        let f0 = canvas.textFieldFrame ?? .zero
+        let hf = canvas.textHandleFrames
+        expect(f0.width > 20 && f0.width < 300, "상자 폭이 글에 맞음 (\(Int(f0.width))pt, 예전엔 이미지 끝까지)")
+        expect(abs((hf[.left]?.maxX ?? -99) - f0.minX) < 0.5 && abs((hf[.right]?.minX ?? -99) - f0.maxX) < 0.5, "양 끝에 막대·손잡이")
+        (window.firstResponder as? NSTextView)?.insertText(" again", replacementRange: NSRange(location: NSNotFound, length: 0))
+        let f1 = canvas.textFieldFrame ?? .zero
+        expect(f1.width > f0.width + 10, "치는 대로 상자가 넓어짐 (\(Int(f0.width)) → \(Int(f1.width)))")
+        key("\r", code: 36)
+        (window.firstResponder as? NSTextView)?.insertText("X", replacementRange: NSRange(location: NSNotFound, length: 0))
+        expect((window.firstResponder as? NSTextView)?.string == "Hello world again\nX" && count() == n52, "Return 은 줄바꿈(확정 안 함)")
+        let f2 = canvas.textFieldFrame ?? .zero
+        expect(f2.height > f1.height * 1.5, "줄바꿈하면 상자가 높아짐")
+        if let rh = canvas.textHandleFrames[.right] {
+            dragView(mid(rh), CGPoint(x: mid(rh).x - f2.width * 0.55, y: mid(rh).y))
+        }
+        let f3 = canvas.textFieldFrame ?? .zero
+        expect(window.firstResponder is NSTextView, "손잡이를 끌어도 입력은 계속")
+        expect(f3.width < f2.width * 0.7 && f3.height > f2.height * 1.2, "오른쪽 손잡이로 폭을 좁히면 줄이 나뉨 (\(Int(f2.width))×\(Int(f2.height)) → \(Int(f3.width))×\(Int(f3.height)))")
+        if let lh = canvas.textHandleFrames[.left] {
+            dragView(mid(lh), CGPoint(x: mid(lh).x - 30, y: mid(lh).y))
+        }
+        let f4 = canvas.textFieldFrame ?? .zero
+        expect(abs(f4.maxX - f3.maxX) < 1 && f4.minX < f3.minX - 20, "왼쪽 손잡이는 왼쪽 끝만 옮김")
+        snapshot("textbox-editing")
+        key("\u{1B}", code: 53)
+        let committed = lastText()
+        expect(count() == n52 + 1 && committed?.0 == "Hello world again\nX" && committed?.2 != nil, "Esc 로 확정, 줄바꿈과 폭 저장")
+        let wrap0 = committed?.2 ?? 0, fs0 = committed?.1 ?? 0
+        let box0 = canvas.state.annotations.last?.textBox ?? .zero
+        expect(abs(box0.height * canvas.displayScale - (f4.height - TextBoxLayout.fieldExtraHeight)) < 3, "확정한 글 높이가 입력 칸과 같음(줄 나눔 같음)")
+
+        tool(.arrow)
+        if let tb = canvas.state.annotations.last?.textBox {
+            let c = canvas.convert(canvas.toView(CGPoint(x: tb.minX + 4, y: tb.minY + 4)), to: nil)
+            mouse(.leftMouseDown, c); mouse(.leftMouseUp, c)
+        }
+        expect(canvas.selectedTextRect != nil, "화살표 도구로 글을 누르면 글 상자 손잡이")
+        snapshot("textbox-selected")
+        if let r = canvas.selectedTextHandlePoint(.right) {
+            dragView(r, CGPoint(x: r.x + 120, y: r.y))
+        }
+        expect((lastText()?.2 ?? 0) > wrap0 + 100 && lastText()?.1 == fs0, "고른 글 옆 손잡이: 폭만 넓어짐")
+        key("z", code: 6, flags: .command)
+        expect(lastText()?.2 == wrap0, "폭 바꾸기 되돌리기")
+        if let c = canvas.selectedTextHandlePoint(.corner) {
+            dragView(c, CGPoint(x: c.x + 60, y: c.y + 60))
+        }
+        let big = lastText()
+        expect((big?.1 ?? 0) > fs0 * 1.2 && (big?.2 ?? 0) > wrap0 * 1.2, "오른쪽 아래 점: 글자 크기와 폭이 함께 커짐 (\(Int(fs0)) → \(Int(big?.1 ?? 0)))")
+        snapshot("textbox-scaled")
+        key("z", code: 6, flags: .command)
+        expect(lastText()?.1 == fs0, "글자 크기 바꾸기 되돌리기")
+        column.sizeButton.performClick(nil)
+        column.subButton(matching: Palette.sizeLabels[4])?.performClick(nil)
+        expect(lastText()?.1 == Palette.fontSizes[4] * canvas.pixelScale && lastText()?.2 == wrap0, "크기 열: 글자 크기만 바뀌고 폭은 그대로")
+        key("z", code: 6, flags: .command)
+        canvas.sizeIndex = Palette.defaultSizeIndex
+        if let tb = canvas.state.annotations.last?.textBox {
+            let c = canvas.convert(canvas.toView(CGPoint(x: tb.minX + 4, y: tb.minY + 4)), to: nil)
+            mouse(.leftMouseDown, c, clicks: 2); mouse(.leftMouseUp, c, clicks: 2)
+        }
+        expect(window.firstResponder is NSTextView && abs((canvas.textFieldFrame?.width ?? 0) - f4.width) < 2, "두 번 누르면 저장된 폭으로 다시 편집")
+        key("\u{1B}", code: 53)
+        key("z", code: 6, flags: .command)
+        key("z", code: 6, flags: .command)
+        expect(count() == n52, "글 상자 시험 되돌리기")
+        tool(.arrow)
+
+        print("5-3. 주석 손잡이 (끝점·모서리·크기·꼬리 방향, Shift, 되돌리기)")
+        let n53 = count()
+        let ps = canvas.pixelScale
+        func dragPt(_ a: CGPoint, _ b: CGPoint, flags: NSEvent.ModifierFlags = []) {
+            let p1 = canvas.convert(a, to: nil), p2 = canvas.convert(b, to: nil)
+            mouse(.leftMouseDown, p1, flags: flags)
+            for i in 1...10 {
+                let t = CGFloat(i) / 10
+                mouse(.leftMouseDragged, NSPoint(x: p1.x + (p2.x - p1.x) * t, y: p1.y + (p2.y - p1.y) * t), flags: flags)
+            }
+            mouse(.leftMouseUp, p2, flags: flags)
+        }
+        /// 붙여 넣어 고른 주석(붙여 넣기는 12pt 옮겨 놓는다).
+        func place(_ shape: Shape) -> Annotation {
+            canvas.paste(annotation: Annotation(shape: shape, color: Palette.colors[0], width: Palette.strokeWidths[Palette.defaultSizeIndex] * ps))
+            let a = canvas.state.annotations.last!
+            canvas.scrollToVisible(CGRect(origin: canvas.toView(a.bounds.origin), size: CGSize(width: 10, height: 10)).insetBy(dx: -260, dy: -200))
+            return a
+        }
+        /// 손잡이를 (dx, dy) 포인트만큼 끈다. 끈 양을 이미지 픽셀로 돌려준다.
+        @discardableResult
+        func pull(_ h: EditHandle, _ dx: CGFloat, _ dy: CGFloat, flags: NSEvent.ModifierFlags = []) -> CGVector? {
+            guard let p = canvas.editHandlePoint(h) else { expect(false, "손잡이 \(h) 보임"); return nil }
+            dragPt(p, CGPoint(x: p.x + dx, y: p.y + dy), flags: flags)
+            return CGVector(dx: dx / canvas.displayScale, dy: dy / canvas.displayScale)
+        }
+        func near(_ a: CGPoint, _ b: CGPoint) -> Bool { a.distance(to: b) < 3 * ps }
+        func near(_ a: CGFloat, _ b: CGFloat) -> Bool { abs(a - b) < 3 * ps }
+        func cur() -> Shape { canvas.state.annotations.last!.shape }
+        func undoBack(_ a: Annotation, _ what: String) {
+            key("z", code: 6, flags: .command)
+            expect(canvas.state.annotations.last.map { "\($0.shape)" } == "\(a.shape)" && canvas.state.annotations.count == count(), "\(what) 되돌리기")
+        }
+        func pt(_ fx: CGFloat, _ fy: CGFloat) -> CGPoint { CGPoint(x: pixelW * fx, y: pixelH * fy) }
+        func rc(_ fx: CGFloat, _ fy: CGFloat, _ fw: CGFloat, _ fh: CGFloat) -> CGRect { CGRect(x: pixelW * fx, y: pixelH * fy, width: pixelW * fw, height: pixelH * fh) }
+
+        // 화살표: 끝점을 끌면 방향과 길이가 바뀌고 시작점은 그대로
+        let ar = place(.arrow(pt(0.30, 0.30), pt(0.40, 0.36)))
+        expect(canvas.editHandlePoints().count == 2, "화살표 손잡이 2개(양 끝)")
+        snapshotSelection("handles-arrow")
+        if case let .arrow(a0, b0) = ar.shape, let v = pull(.end(1), 40, 50), case let .arrow(a1, b1) = cur() {
+            expect(near(a1, a0) && near(b1, CGPoint(x: b0.x + v.dx, y: b0.y + v.dy)), "화살표 끝점 이동, 시작점 그대로")
+            undoBack(ar, "화살표 끝점")
+        }
+        if case let .arrow(a0, b0) = ar.shape, let v = pull(.end(0), -30, 0), case let .arrow(a1, b1) = cur() {
+            expect(near(b1, b0) && near(a1, CGPoint(x: a0.x + v.dx, y: a0.y)), "화살표 시작점 이동, 끝점 그대로")
+            undoBack(ar, "화살표 시작점")
+        }
+        if case let .arrow(a0, _) = ar.shape, pull(.end(1), 60, 9, flags: .shift) != nil, case let .arrow(_, b1) = cur() {
+            let ang = atan2(b1.y - a0.y, b1.x - a0.x) * 180 / .pi
+            expect(abs(ang / 45 - (ang / 45).rounded()) < 0.02, "Shift 로 끌면 45도 단위 (\(Int(ang))도)")
+            undoBack(ar, "Shift 끝점")
+        }
+
+        // 선
+        key("z", code: 6, flags: .command) // 앞 주석 붙여 넣기 되돌리기
+        let ln = place(.line(pt(0.30, 0.45), pt(0.42, 0.45)))
+        if case let .line(a0, b0) = ln.shape, let v = pull(.end(1), 20, -40), case let .line(a1, b1) = cur() {
+            expect(near(a1, a0) && near(b1, CGPoint(x: b0.x + v.dx, y: b0.y + v.dy)), "선 끝점 이동")
+            undoBack(ln, "선 끝점")
+        }
+
+        // 직사각형: 모서리·변, Shift 는 비율 고정
+        key("z", code: 6, flags: .command) // 앞 주석 붙여 넣기 되돌리기
+        let rt = place(.rectangle(rc(0.30, 0.30, 0.10, 0.06)))
+        expect(canvas.editHandlePoints().count == 4, "사각형 손잡이 4개(모서리만)")
+        if let h = canvas.editHandlePoint(.box(.bottomRight)) {
+            expect(canvas.cursorKind(atView: h) == .move, "손잡이 위에서는 네 방향 이동 커서(Skitch 와 같음)")
+            expect(canvas.cursorKind(atView: CGPoint(x: h.x + 80, y: h.y + 80)) == .tool, "빈 곳에서는 도구 커서")
+        }
+        snapshotSelection("handles-rect")
+        if case let .rectangle(r0) = rt.shape, let v = pull(.box(.bottomRight), 40, 30), case let .rectangle(r1) = cur() {
+            expect(near(r1.origin, r0.origin) && near(r1.width, r0.width + v.dx) && near(r1.height, r0.height + v.dy), "사각형 오른쪽 아래 모서리: 크기 변경, 왼쪽 위 그대로")
+            undoBack(rt, "사각형 모서리")
+        }
+        if case let .rectangle(r0) = rt.shape, let v = pull(.box(.topLeft), -30, 25), case let .rectangle(r1) = cur() {
+            expect(near(r1.maxX, r0.maxX) && near(r1.maxY, r0.maxY) && near(r1.minX, r0.minX + v.dx) && near(r1.minY, r0.minY + v.dy), "사각형 왼쪽 위 모서리: 오른쪽 아래 그대로")
+            undoBack(rt, "사각형 왼쪽 위")
+        }
+        if case let .rectangle(r0) = rt.shape, pull(.box(.bottomRight), 80, 30, flags: .shift) != nil, case let .rectangle(r1) = cur() {
+            expect(abs(r1.width - r1.height) < 0.5 && near(r1.origin, r0.origin) && r1.width < r0.width + 80 / canvas.displayScale, "Shift 모서리: 짧은 쪽에 맞춘 정사각형 (\(Int(r1.width))×\(Int(r1.height)))")
+            undoBack(rt, "Shift 모서리")
+        }
+
+        // 둥근 사각형·타원·모자이크
+        key("z", code: 6, flags: .command) // 앞 주석 붙여 넣기 되돌리기
+        let rr = place(.roundedRectangle(rc(0.30, 0.30, 0.10, 0.06)))
+        if case let .roundedRectangle(r0) = rr.shape, let v = pull(.box(.topLeft), -20, -20), case let .roundedRectangle(r1) = cur() {
+            expect(near(r1.maxX, r0.maxX) && near(r1.maxY, r0.maxY) && near(r1.minX, r0.minX + v.dx) && near(r1.minY, r0.minY + v.dy), "둥근 사각형 왼쪽 위 모서리")
+            undoBack(rr, "둥근 사각형")
+        }
+        key("z", code: 6, flags: .command) // 앞 주석 붙여 넣기 되돌리기
+        let el = place(.ellipse(rc(0.30, 0.30, 0.10, 0.06)))
+        snapshotSelection("handles-ellipse")
+        if case let .ellipse(r0) = el.shape, let v = pull(.box(.bottomLeft), -20, 40), case let .ellipse(r1) = cur() {
+            expect(near(r1.maxX, r0.maxX) && near(r1.minY, r0.minY) && near(r1.width, r0.width - v.dx) && near(r1.height, r0.height + v.dy), "타원 왼쪽 아래 모서리")
+            undoBack(el, "타원")
+        }
+        key("z", code: 6, flags: .command) // 앞 주석 붙여 넣기 되돌리기
+        let px = place(.pixelate(rc(0.30, 0.30, 0.10, 0.06)))
+        if case let .pixelate(r0) = px.shape, let v = pull(.box(.topRight), 50, -20), case let .pixelate(r1) = cur() {
+            expect(near(r1.width, r0.width + v.dx) && near(r1.minX, r0.minX) && near(r1.maxY, r0.maxY), "모자이크 오른쪽 위 모서리: 영역 바뀜")
+            undoBack(px, "모자이크")
+        }
+
+        // 마커·하이라이터: 오른쪽 아래 점 하나. 왼쪽 위를 고정하고 선·굵기를 함께 키우고 줄임
+        key("z", code: 6, flags: .command) // 앞 주석 붙여 넣기 되돌리기
+        let mk = place(.marker((0..<12).map { i in pt(0.30 + CGFloat(i) * 0.008, 0.32 + 0.02 * sin(CGFloat(i))) }))
+        snapshotSelection("handles-marker")
+        expect(canvas.editHandlePoints().count == 1, "마커 손잡이 1개")
+        if case let .marker(p0) = mk.shape, let h0 = mk.editHandles.first?.1, pull(.scale, 60, 30) != nil, let now = canvas.state.annotations.last, case let .marker(p1) = now.shape {
+            let o = mk.scaleAnchor
+            let k = CGRect(points: p1).width / CGRect(points: p0).width
+            let kh = CGRect(points: p1).height / CGRect(points: p0).height
+            let target = CGPoint(x: h0.x + 60 / canvas.displayScale, y: h0.y + 30 / canvas.displayScale)
+            expect(k > 1.1 && abs(k - kh) < 0.02 && abs(k - target.distance(to: o) / h0.distance(to: o)) < 0.03 && abs(now.width - mk.width * k) < 0.01 * ps,
+                   "마커 점: 같은 비율로 커지고 굵기도 함께 (\(String(format: "%.2f", k))배)")
+            expect(near(now.scaleAnchor, o), "마커 왼쪽 위 그대로")
+            undoBack(mk, "마커")
+        }
+        key("z", code: 6, flags: .command) // 앞 주석 붙여 넣기 되돌리기
+        let hl = place(.highlighter([pt(0.30, 0.40), pt(0.42, 0.40)]))
+        if case let .highlighter(p0) = hl.shape, pull(.scale, -150, -20) != nil, case let .highlighter(p1) = cur() {
+            expect(CGRect(points: p1).width < CGRect(points: p0).width * 0.85, "하이라이터 점: 안쪽으로 끌면 줄어듦")
+            undoBack(hl, "하이라이터")
+        }
+
+        // 스탬프: 크기와 꼬리 끝
+        let r0s = Annotation.stampRadius(pixelScale: ps)
+        key("z", code: 6, flags: .command) // 앞 주석 붙여 넣기 되돌리기
+        let st = place(.stamp(.approved, pt(0.34, 0.34), r0s, pt(0.40, 0.42)))
+        expect(canvas.editHandlePoints().count == 1, "스탬프 손잡이 1개(둘레 원 위)")
+        snapshotSelection("handles-stamp")
+        if case let .stamp(_, c0, r0, t0) = st.shape, let t0, let h = canvas.editHandlePoint(.stampTail) {
+            let cv = canvas.toView(c0)
+            // 둘레 점을 원 반대쪽(왼쪽 아래)으로 돌린다
+            dragPt(h, CGPoint(x: cv.x - (h.x - cv.x), y: h.y))
+            if case let .stamp(_, c1, r1, t1?) = cur() {
+                expect(near(c1, c0) && r1 == r0 && t1.x < c0.x && t1.y > c0.y && abs(t1.distance(to: c0) - t0.distance(to: c0)) < 2,
+                       "스탬프 둘레 점: 꼬리 방향만 돌아감(크기·꼬리 길이 그대로)")
+            } else { expect(false, "스탬프 꼬리 있음") }
+            undoBack(st, "스탬프 꼬리 방향")
+        }
+        key("z", code: 6, flags: .command) // 앞 주석 붙여 넣기 되돌리기
+        let st2 = place(.stamp(.question, pt(0.34, 0.34), r0s, nil))
+        if let h = canvas.editHandlePoint(.stampTail) {
+            dragPt(h, CGPoint(x: h.x, y: h.y - 120))
+            if case let .stamp(_, c1, _, t1?) = cur() { expect(t1.y < c1.y, "꼬리 없던 스탬프에 꼬리가 생김(위쪽)") } else { expect(false, "꼬리 생김") }
+            undoBack(st2, "꼬리 만들기")
+        }
+
+        key("z", code: 6, flags: .command)
+        for _ in 0..<16 where count() > n53 { key("z", code: 6, flags: .command) }
+        expect(count() == n53, "손잡이 시험 되돌리기")
+        canvas.zoom = nil
         tool(.arrow)
 
         print("6. 복사")
@@ -417,9 +681,9 @@ final class UITestRunner {
         if let tv = window.firstResponder as? NSTextView {
             expect(tv.string == "h", "글자 키로 글 입력 시작")
             tv.insertText("i", replacementRange: NSRange(location: NSNotFound, length: 0))
-            key("\r", code: 36)
+            key("\u{1B}", code: 53)
         } else { expect(false, "글자 키로 입력 칸 열림") }
-        if case let .text(o, str, _)? = canvas.state.annotations.last?.shape {
+        if case let .text(o, str, _, _)? = canvas.state.annotations.last?.shape {
             expect(str == "hi" && canvas.fullImageRect.contains(o), "입력한 글 'hi' 가 이미지 안에")
         } else { expect(false, "입력한 글 저장") }
         expect(count() == n7 + 1, "주석 하나 늘어남")
@@ -465,7 +729,7 @@ final class UITestRunner {
         menu("이미지", "대칭")
         let flipped = canvas.state.annotations[0].bounds
         expect(abs(flipped.minX - (pixelW - rect0.maxX)) < 2 && abs(flipped.minY - rect0.minY) < 2, "좌우 대칭 후 사각형 위치")
-        if let t = canvas.state.annotations.first(where: { $0.isText }), case let .text(o, _, _) = t.shape {
+        if let t = canvas.state.annotations.first(where: { $0.isText }), case let .text(o, _, _, _) = t.shape {
             expect(o.x >= 0 && o.x < pixelW, "대칭 후 글이 이미지 안")
         }
         key("z", code: 6, flags: .command)
@@ -524,6 +788,9 @@ final class UITestRunner {
 
         print("13. 영역 캡처 화면 (Skitch 08-area-capture-overlay)")
         testCaptureOverlay()
+
+        print("15. 창 하나만 쓰기 (새 이미지는 같은 창에)")
+        testSingleWindow()
 
         finish(nil)
     }
@@ -653,6 +920,63 @@ final class UITestRunner {
             expect(fired && !cd.window.isVisible && CountdownController.current == nil,
                    "끝나면 창 내리고 찍기 호출 (fired=\(fired) visible=\(cd.window.isVisible) current=\(CountdownController.current != nil) 남은=\(cd.remainingSeconds))")
         } else { expect(false, "카운트다운 시작") }
+    }
+
+    private func testSingleWindow() {
+        guard let app, let blank = Renderer.blank(width: 400, height: 300),
+              let other = Renderer.blank(width: 640, height: 480) else { expect(false, "시험 이미지"); return }
+        let windows = { NSApp.windows.filter { $0.windowController is EditorWindowController && $0.isVisible }.count }
+        let before = app.editors.count
+        let prompts = { EditorWindowController.replacePromptCount }
+
+        // 주석이 있는 노트 → 취소하면 그대로
+        expect(count() > 0, "주석이 있는 상태에서 시작")
+        let annotationsBefore = count()
+        EditorWindowController.replaceChoiceOverride = { .cancel }
+        var p0 = prompts()
+        let r1 = app.openEditor(image: other, pixelScale: 1, title: "다른 이미지")
+        expect(r1 === editor && prompts() == p0 + 1, "저장 안 한 노트에 새 이미지 → 확인 창")
+        expect(count() == annotationsBefore && canvas.imagePixelSize.width != 640, "취소 → 기존 노트 그대로")
+        expect(app.editors.count == before && windows() == 1, "창 수 그대로 1개 (\(windows()))")
+
+        // 지우고 바꾸기 → 같은 창에 새 이미지, 주석·되돌리기 비움
+        EditorWindowController.replaceChoiceOverride = { .discard }
+        p0 = prompts()
+        let r2 = app.openEditor(image: other, pixelScale: 1, title: "다른 이미지")
+        expect(r2 === editor && prompts() == p0 + 1, "지우고 바꾸기 → 같은 창")
+        expect(canvas.imagePixelSize == CGSize(width: 640, height: 480) && count() == 0 && !canvas.canUndo,
+               "새 이미지 640x480, 주석·되돌리기 없음")
+        expect(editor.bottomBar.nameButton.text == "다른 이미지" && !editor.isDirty, "이름 바뀜, 수정 표시 없음")
+        expect(app.editors.count == before && windows() == 1, "창 수 1개 (\(windows()))")
+        snapshot("replaced")
+
+        // 손대지 않은 캡처도 저장 전이면 묻는다
+        p0 = prompts()
+        _ = app.openEditor(image: blank, pixelScale: 1, title: AppInfo.blankTitle, hasContent: false)
+        expect(prompts() == p0 + 1 && canvas.imagePixelSize.width == 400, "손대지 않은 캡처도 확인 후 바꿈")
+
+        // 빈 캔버스는 묻지 않고 바꾼다
+        p0 = prompts()
+        _ = app.openEditor(image: other, pixelScale: 1, title: "세 번째")
+        expect(prompts() == p0 && canvas.imagePixelSize.width == 640, "빈 캔버스는 묻지 않고 바꿈")
+
+        // 끌어 놓기 경로도 같은 창으로
+        let url = outDir.appendingPathComponent("drop.png")
+        if let data = Renderer.data(blank, format: .png, pixelScale: 1) { try? data.write(to: url) }
+        EditorWindowController.replaceChoiceOverride = { .discard }
+        canvas.onOpenImage?(url)
+        pump(0.2)
+        expect(canvas.imagePixelSize.width == 400 && editor.bottomBar.nameButton.text == "drop", "끌어 놓은 파일을 같은 창에 엶")
+        expect(app.editors.count == before && windows() == 1, "끌어 놓은 뒤에도 창 1개 (\(windows()))")
+        EditorWindowController.replaceChoiceOverride = nil
+
+        let alert = EditorWindowController.makeReplaceAlert()
+        alert.beginSheetModal(for: window) { _ in }
+        pump(0.6)
+        expect(alert.buttons.map(\.title) == ["저장하고 바꾸기…", "지우고 바꾸기", "취소"], "확인 창 버튼 3개")
+        snapshotWindow(window, "replace-alert")
+        window.endSheet(alert.window)
+        pump(0.3)
     }
 
     private func snapshotWindow(_ w: NSWindow, _ name: String) {

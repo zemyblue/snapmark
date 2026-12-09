@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 /// 앱 정보. 이름과 식별자는 이 파일에서만 정의한다.
 enum AppInfo {
     static let name = "Snapmark"
-    static let displayName = "스냅마크"
+    static let displayName = "Snapmark"
     static let bundleIdentifier = "com.zemyblue.snapmark"
     static let blankTitle = "공백"
 }
@@ -313,6 +313,37 @@ enum BottomBarLayout {
     static let dragTabTopInset: CGFloat = 1
 }
 
+/// 글 상자(Skitch 를 켜서 잰 값, 포인트).
+enum TextBoxLayout {
+    static let barWidth: CGFloat = 2
+    static let handleRadius: CGFloat = 7
+    static let handleLineWidth: CGFloat = 1.5
+    static let cornerDotRadius: CGFloat = 6
+    static let selectionLineWidth: CGFloat = 2
+    static let selectionPad: CGFloat = 3
+    /// 손잡이를 잡는 거리.
+    static let handleHit: CGFloat = 10
+    /// 입력 칸 안쪽 글 시작 여백(칸 테두리 2 + 줄 여백 2).
+    static let fieldInset: CGFloat = 4
+    /// 글에 맞춘 폭일 때 커서 자리.
+    static let caretRoom: CGFloat = 4
+    static let fieldExtraHeight: CGFloat = 2
+    /// 줄바꿈 폭의 최소값(글자 크기 배수).
+    static let minWrapEms: CGFloat = 1
+    /// 모서리 점으로 바꿀 수 있는 글자 크기 범위(포인트).
+    static let minFontSize: CGFloat = 6
+    static let maxFontSize: CGFloat = 300
+}
+
+/// 고른 주석 손잡이(포인트).
+enum EditHandleLayout {
+    /// 손잡이 점 반지름(Skitch 지름 12pt).
+    static let radius: CGFloat = 6
+    /// 모양을 따라 겹쳐 그리는 파란 선 굵기.
+    static let lineWidth: CGFloat = 2
+    static let hit: CGFloat = 10
+}
+
 enum CanvasLayout {
     /// 창에 맞출 때 이미지 둘레 여백.
     static let fitMargin: CGFloat = 40
@@ -432,6 +463,18 @@ enum Theme {
     static let capturePanel = NSColor(white: 0.13, alpha: 0.94)
     static let crosshair = NSColor.white.withAlphaComponent(0.85)
     static let countdownBackground = NSColor.black.withAlphaComponent(0.6)
+    /// 글 상자: 편집 중 양 끝 막대·손잡이 테두리(Skitch #60B7E1).
+    static let textBoxBar = NSColor(srgbRed: 0.376, green: 0.718, blue: 0.882, alpha: 1)
+    /// 고른 글을 두르는 파란 선(Skitch 비교 그림에서 막대와 같은 파랑으로 보임. #92CCE5 는 가장자리 번짐).
+    static let textBoxSelection = NSColor(srgbRed: 0.376, green: 0.718, blue: 0.882, alpha: 1)
+    static let textBoxHandleFill = NSColor.white
+    /// 고른 주석 손잡이 점(Skitch #60B7E1, 흰 테두리 없음).
+    static let editHandleFill = NSColor(srgbRed: 0.376, green: 0.718, blue: 0.882, alpha: 1)
+    /// 고른 주석 모양을 따라 겹쳐 그리는 선.
+    static let editHandleLine = NSColor(srgbRed: 0.376, green: 0.718, blue: 0.882, alpha: 0.85)
+    /// 편집 중 글 상자 바탕: 흰색 약 63% (Skitch 에서 빨간 바탕 243,88,46 이 250,193,181 로 보임).
+    /// 흰 이미지 위에서는 보이지 않고 어두운 이미지 위에서 밝은 회색.
+    static let textBoxFill = NSColor.white.withAlphaComponent(0.63)
 }
 
 // MARK: - 확대

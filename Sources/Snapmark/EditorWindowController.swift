@@ -293,6 +293,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
 
     private func documentChanged() {
         isDirty = canvas.hasAnnotations || canvas.canUndo
+        if isDirty { hasUnkeptContent = true }
         window?.isDocumentEdited = isDirty
         column.setColor(canvas.color)
         updateBottomBar()
@@ -300,7 +301,64 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
 
     private func markClean() {
         isDirty = false
+        hasUnkeptContent = false
         window?.isDocumentEdited = false
+    }
+
+    /// 다른 이미지로 바꾸면 잃게 되는 내용이 있는지(저장·복사·끌어내기를 하지 않은 캡처나 주석).
+    /// 빈 캔버스로 시작했거나 저장한 뒤 바뀐 것이 없으면 false.
+    var hasUnkeptContent = true
+
+    /// 새 이미지로 바꿀 때 지금 노트를 어떻게 할지.
+    enum ReplaceChoice { case save, discard, cancel }
+
+    /// 시험에서 확인 창 대신 답을 정한다.
+    static var replaceChoiceOverride: (() -> ReplaceChoice)?
+    /// 시험에서 확인 창이 몇 번 떴는지 센다.
+    private(set) static var replacePromptCount = 0
+
+    private func askReplaceChoice() -> ReplaceChoice {
+        switch Self.makeReplaceAlert().runModal() {
+        case .alertFirstButtonReturn: return .save
+        case .alertSecondButtonReturn: return .discard
+        default: return .cancel
+        }
+    }
+
+    static func makeReplaceAlert() -> NSAlert {
+        let alert = NSAlert()
+        alert.messageText = "현재 노트를 새 이미지로 바꿀까요?"
+        alert.informativeText = "지금 노트는 저장하거나 복사하지 않았습니다. 지우고 바꾸면 되돌릴 수 없습니다."
+        alert.addButton(withTitle: "저장하고 바꾸기…")
+        alert.addButton(withTitle: "지우고 바꾸기")
+        alert.addButton(withTitle: "취소")
+        return alert
+    }
+
+    /// 이 창에 새 이미지를 연다(창을 새로 만들지 않는다).
+    /// 잃게 되는 내용이 있으면 저장할지, 지우고 바꿀지, 그만둘지 먼저 묻는다. 바꿨으면 true.
+    @discardableResult
+    func replace(image: CGImage, pixelScale: CGFloat, title: String, hasContent: Bool) -> Bool {
+        canvas.finishTextEditing()
+        if hasUnkeptContent || isDirty {
+            Self.replacePromptCount += 1
+            window?.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            switch Self.replaceChoiceOverride?() ?? askReplaceChoice() {
+            case .save: guard runSavePanel() else { return false }
+            case .discard: break
+            case .cancel: return false
+            }
+        }
+        if canvas.tool == .crop { finishCrop(apply: false) }
+        column.closeSub(animated: false)
+        canvas.load(image: image, pixelScale: pixelScale)
+        documentName = title
+        savedURL = nil
+        markClean()
+        hasUnkeptContent = hasContent
+        updateBottomBar()
+        return true
     }
 
     // MARK: 위 막대

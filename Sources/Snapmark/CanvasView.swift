@@ -46,7 +46,7 @@ enum CropHandle: CaseIterable {
 /// 이미지를 보여 주고 주석을 그리는 화면. NSScrollView 의 문서 뷰로 들어간다. 모델은 이미지 픽셀 좌표로 둔다.
 final class CanvasView: NSView, NSTextFieldDelegate {
     private(set) var state: DocumentState
-    let pixelScale: CGFloat
+    private(set) var pixelScale: CGFloat
     private var pixelatedCache: CGImage?
     private var pixelatedDirty = true
 
@@ -80,6 +80,12 @@ final class CanvasView: NSView, NSTextFieldDelegate {
     private var editingTextID: UUID?
     private var editingTextOrigin: CGPoint = .zero
     private var editingFontSize: CGFloat = 0
+    /// 편집 중인 글의 줄바꿈 폭(픽셀). nil 이면 글에 맞춤.
+    private var editingWrap: CGFloat?
+    /// 편집 중 양 끝 막대와 손잡이.
+    private var editHandles: [TextHandleView] = []
+    private var textDrag: TextDrag?
+    private var shapeDrag: ShapeDrag?
 
     private(set) var expandButtons: [CanvasEdge: DrawnButton] = [:]
     private var hoverEdge: CanvasEdge?
@@ -250,6 +256,7 @@ final class CanvasView: NSView, NSTextFieldDelegate {
 
     override func mouseMoved(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
+        cursor(for: cursorKind(atView: p)).set()
         let near = expandButtons.first { _, b in
             let c = CGPoint(x: b.frame.midX, y: b.frame.midY)
             return abs(p.x - c.x) < CanvasLayout.expandHoverDistance && abs(p.y - c.y) < CanvasLayout.expandHoverDistance
@@ -303,13 +310,19 @@ final class CanvasView: NSView, NSTextFieldDelegate {
         Renderer.drawDocument(drawState, pixelated: needsPix ? pixelated : nil, pixelScale: pixelScale)
         NSGraphicsContext.restoreGraphicsState()
 
-        if let sel = selectedAnnotation, editingTextID != sel.id {
-            let r = viewRect(for: sel.bounds).insetBy(dx: -3, dy: -3)
-            let path = NSBezierPath(roundedRect: r, xRadius: 3, yRadius: 3)
-            path.lineWidth = 1.5
-            path.setLineDash([5, 3], count: 2, phase: 0)
-            NSColor.controlAccentColor.setStroke()
-            path.stroke()
+        if let sel = selectedAnnotation, editingTextID != sel.id, let r = selectedTextRect {
+            _ = sel
+            let border = NSBezierPath(rect: r)
+            border.lineWidth = TextBoxLayout.selectionLineWidth
+            Theme.textBoxSelection.setStroke()
+            border.stroke()
+            TextBoxArt.drawHalfHandle(center: CGPoint(x: r.minX, y: r.midY), outward: -1)
+            TextBoxArt.drawHalfHandle(center: CGPoint(x: r.maxX, y: r.midY), outward: 1)
+            let d = TextBoxLayout.cornerDotRadius
+            Theme.textBoxBar.setFill()
+            NSBezierPath(ovalIn: CGRect(x: r.maxX - d, y: r.maxY - d, width: d * 2, height: d * 2)).fill()
+        } else if let sel = selectedAnnotation, editingTextID != sel.id, tool != .crop {
+            drawEditHandles(for: sel)
         }
 
         if tool == .crop, cropMode == .crop, let crop = cropRect {
@@ -355,7 +368,21 @@ final class CanvasView: NSView, NSTextFieldDelegate {
     }
 
     override func resetCursorRects() {
-        addCursorRect(bounds, cursor: tool == .select ? .arrow : (tool == .text ? .iBeam : .crosshair))
+        addCursorRect(bounds, cursor: cursor(for: .tool))
+    }
+
+    /// 보기 좌표의 점에서 보일 커서. Skitch 처럼 고른 주석의 손잡이와 선 위에서는 네 방향 이동 커서.
+    func cursorKind(atView p: CGPoint) -> CanvasCursor {
+        guard tool != .crop, textField == nil, let sel = selectedAnnotation, !sel.isText else { return .tool }
+        if editHandlePoints().contains(where: { $0.1.distance(to: p) <= EditHandleLayout.hit }) { return .move }
+        return sel.hitTest(toImage(p), tolerance: 4 * pixelScale) ? .move : .tool
+    }
+
+    private func cursor(for kind: CanvasCursor) -> NSCursor {
+        switch kind {
+        case .move: return CanvasCursor.moveCursor
+        case .tool: return tool == .select ? .arrow : (tool == .text ? .iBeam : .crosshair)
+        }
     }
 
     // MARK: 마우스
@@ -364,6 +391,14 @@ final class CanvasView: NSView, NSTextFieldDelegate {
         window?.makeFirstResponder(self)
         if textField != nil { commitText() }
         let p = point(for: event)
+        if let h = selectedTextHandle(atView: convert(event.locationInWindow, from: nil)) {
+            beginTextDrag(h, at: p)
+            return
+        }
+        if let h = editHandle(atView: convert(event.locationInWindow, from: nil)), let sel = selectedAnnotation {
+            shapeDrag = ShapeDrag(handle: h, start: sel, undo: state, moved: false)
+            return
+        }
         dragOrigin = p
         lastDragPoint = p
         movingSelection = false
@@ -399,6 +434,14 @@ final class CanvasView: NSView, NSTextFieldDelegate {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if textDrag != nil { updateTextDrag(point(for: event)); return }
+        if let d = shapeDrag {
+            guard let idx = state.annotations.firstIndex(where: { $0.id == d.start.id }) else { return }
+            state.annotations[idx] = d.start.moving(d.handle, to: point(for: event), keepShape: event.modifierFlags.contains(.shift))
+            shapeDrag?.moved = true
+            needsDisplay = true
+            return
+        }
         guard let start = dragOrigin else { return }
         var p = point(for: event)
         if event.modifierFlags.contains(.shift) { p = constrain(p, from: start) }
@@ -431,6 +474,13 @@ final class CanvasView: NSView, NSTextFieldDelegate {
     }
 
     override func mouseUp(with event: NSEvent) {
+        if textDrag != nil { finishTextDrag(); return }
+        if let d = shapeDrag {
+            shapeDrag = nil
+            if d.moved { pushUndo(d.undo); onChange?() }
+            needsDisplay = true
+            return
+        }
         defer { dragOrigin = nil; lastDragPoint = nil; moveStartState = nil; movingSelection = false; needsDisplay = true }
         if movingSelection {
             if let before = moveStartState, let start = dragOrigin, let last = lastDragPoint, start != last {
@@ -515,33 +565,195 @@ final class CanvasView: NSView, NSTextFieldDelegate {
         editingTextID = existing?.id
         editingTextOrigin = p
         editingFontSize = fontSize
-        if let existing, case let .text(_, _, fs) = existing.shape { editingFontSize = fs; color = existing.color }
+        editingWrap = nil
+        if let existing, case let .text(_, _, fs, wrap) = existing.shape { editingFontSize = fs; editingWrap = wrap; color = existing.color }
         let field = NSTextField(string: string)
         field.isBordered = false
         field.drawsBackground = true
-        field.backgroundColor = NSColor.white.withAlphaComponent(0.85)
+        field.backgroundColor = Theme.textBoxFill
         field.focusRingType = .none
         field.textColor = color
         field.delegate = self
-        field.cell?.wraps = false
-        field.cell?.isScrollable = true
+        field.usesSingleLineMode = false
+        field.maximumNumberOfLines = 0
+        field.lineBreakMode = .byWordWrapping
+        field.cell?.wraps = true
+        field.cell?.isScrollable = false
         addSubview(field)
         textField = field
+        editHandles = [TextHandle.left, .right].map { h in
+            let v = TextHandleView(handle: h, canvas: self)
+            addSubview(v)
+            return v
+        }
         positionTextField(field)
         window?.makeFirstResponder(field)
         needsDisplay = true
     }
 
+    /// 입력 칸을 글 상자 크기에 맞춘다. 글에 맞춤이면 치는 대로 늘고, 폭이 있으면 그 폭에서 줄을 나눈다.
     private func positionTextField(_ field: NSTextField) {
-        let font = TextStyle.font(editingFontSize * displayScale)
+        let s = displayScale
+        let font = TextStyle.font(editingFontSize * s)
         field.font = font
+        let size = TextStyle.boxSize(editingString, fontSize: editingFontSize, wrap: editingWrap)
         let vp = toView(editingTextOrigin)
-        let h = font.boundingRectForFont.height + 6
-        field.frame = CGRect(x: vp.x, y: vp.y, width: max(220, imageViewRect.maxX - vp.x - 10), height: h)
+        let inset = TextBoxLayout.fieldInset
+        let caret = editingWrap == nil ? TextBoxLayout.caretRoom : 0
+        field.frame = CGRect(x: vp.x - inset, y: vp.y,
+                             width: size.width * s + inset * 2 + caret,
+                             height: max(size.height * s, font.boundingRectForFont.height) + TextBoxLayout.fieldExtraHeight)
+        let w = TextBoxLayout.barWidth + TextBoxLayout.handleRadius + TextBoxLayout.handleLineWidth
+        for v in editHandles {
+            let x = v.handle == .left ? field.frame.minX - w : field.frame.maxX
+            v.frame = CGRect(x: x, y: field.frame.minY, width: w, height: field.frame.height)
+            v.needsDisplay = true
+        }
+    }
+
+    /// 입력 중인 글(입력 칸의 편집기 내용).
+    private var editingString: String {
+        guard let field = textField else { return "" }
+        return (field.currentEditor() as? NSTextView)?.string ?? field.stringValue
+    }
+
+    /// 입력 칸(보기 좌표). 시험에서 손잡이 위치를 잡을 때 쓴다.
+    var textFieldFrame: CGRect? { textField?.frame }
+    var textHandleFrames: [TextHandle: CGRect] {
+        Dictionary(uniqueKeysWithValues: editHandles.map { ($0.handle, $0.frame) })
+    }
+
+    func controlTextDidChange(_ obj: Notification) {
+        textField.map { positionTextField($0) }
+        needsDisplay = true
+    }
+
+    private func removeEditHandles() {
+        editHandles.forEach { $0.removeFromSuperview() }
+        editHandles = []
+    }
+
+    // MARK: 주석 손잡이
+
+    /// 고른 주석(글 제외)의 손잡이 자리(보기 좌표).
+    func editHandlePoints() -> [(EditHandle, CGPoint)] {
+        guard tool != .crop, let sel = selectedAnnotation, !sel.isText else { return [] }
+        return sel.editHandles.map { ($0.0, toView($0.1)) }
+    }
+
+    func editHandlePoint(_ h: EditHandle) -> CGPoint? { editHandlePoints().first { $0.0 == h }?.1 }
+
+    private func editHandle(atView p: CGPoint) -> EditHandle? {
+        editHandlePoints()
+            .filter { $0.1.distance(to: p) <= EditHandleLayout.hit }
+            .min { $0.1.distance(to: p) < $1.1.distance(to: p) }?.0
+    }
+
+    /// Skitch 처럼 모양을 따라 파란 선을 겹쳐 그리고, 손잡이 자리에 파란 점을 찍는다.
+    private func drawEditHandles(for a: Annotation) {
+        if let path = a.selectionPath {
+            NSGraphicsContext.saveGraphicsState()
+            let t = NSAffineTransform()
+            t.translateX(by: imageOrigin.x, yBy: imageOrigin.y)
+            t.scale(by: displayScale)
+            let p = t.transform(path)
+            p.lineWidth = EditHandleLayout.lineWidth
+            p.lineCapStyle = .round
+            p.lineJoinStyle = .round
+            Theme.editHandleLine.setStroke()
+            p.stroke()
+            NSGraphicsContext.restoreGraphicsState()
+        }
+        let r = EditHandleLayout.radius
+        Theme.editHandleFill.setFill()
+        for (_, p) in editHandlePoints() {
+            NSBezierPath(ovalIn: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2)).fill()
+        }
+    }
+
+    // MARK: 글 상자 손잡이
+
+    /// 고른 글을 두르는 사각형(보기 좌표). 글이 아니거나 편집 중이면 nil.
+    var selectedTextRect: CGRect? {
+        guard tool != .crop, let sel = selectedAnnotation, editingTextID != sel.id, let box = sel.textBox else { return nil }
+        return viewRect(for: box.insetBy(dx: -sel.textPad, dy: -sel.textPad)).insetBy(dx: -TextBoxLayout.selectionPad, dy: -TextBoxLayout.selectionPad)
+    }
+
+    /// 고른 글의 손잡이 가운데(보기 좌표).
+    func selectedTextHandlePoint(_ h: TextHandle) -> CGPoint? {
+        guard let r = selectedTextRect else { return nil }
+        switch h {
+        case .left: return CGPoint(x: r.minX, y: r.midY)
+        case .right: return CGPoint(x: r.maxX, y: r.midY)
+        case .corner: return CGPoint(x: r.maxX, y: r.maxY)
+        }
+    }
+
+    private func selectedTextHandle(atView p: CGPoint) -> TextHandle? {
+        TextHandle.allCases.first { h in
+            selectedTextHandlePoint(h).map { $0.distance(to: p) <= TextBoxLayout.handleHit } ?? false
+        }
+    }
+
+    /// 손잡이 끌기 시작. 편집 중이면 입력 칸의 글, 아니면 고른 글을 바꾼다.
+    func beginTextDrag(_ h: TextHandle, at p: CGPoint) {
+        if textField != nil {
+            textDrag = TextDrag(handle: h, start: p, last: p, origin: editingTextOrigin, fontSize: editingFontSize, wrap: editingWrap,
+                                box: TextStyle.boxSize(editingString, fontSize: editingFontSize, wrap: editingWrap), undo: nil)
+        } else if let sel = selectedAnnotation, case let .text(o, str, fs, wrap) = sel.shape {
+            textDrag = TextDrag(handle: h, start: p, last: p, origin: o, fontSize: fs, wrap: wrap,
+                                box: TextStyle.boxSize(str, fontSize: fs, wrap: wrap), undo: state)
+        }
+    }
+
+    func updateTextDrag(_ p: CGPoint) {
+        guard var d = textDrag else { return }
+        d.last = p
+        textDrag = d
+        let dx = p.x - d.start.x, dy = p.y - d.start.y
+        var origin = d.origin, fs = d.fontSize, wrap = d.wrap
+        let minW = d.fontSize * TextBoxLayout.minWrapEms
+        switch d.handle {
+        case .right:
+            wrap = max(minW, d.box.width + dx)
+        case .left:
+            let w = max(minW, d.box.width - dx)
+            origin.x = d.origin.x + d.box.width - w
+            wrap = w
+        case .corner:
+            // 상자 가로·세로 늘어난 비율의 평균만큼 글자와 폭을 함께 키운다.
+            let k = ((d.box.width + dx) / max(d.box.width, 1) + (d.box.height + dy) / max(d.box.height, 1)) / 2
+            let lo = TextBoxLayout.minFontSize * pixelScale / d.fontSize, hi = TextBoxLayout.maxFontSize * pixelScale / d.fontSize
+            let kk = min(max(k, lo), hi)
+            fs = d.fontSize * kk
+            wrap = d.wrap.map { $0 * kk }
+        }
+        if let field = textField {
+            editingTextOrigin = origin
+            editingFontSize = fs
+            editingWrap = wrap
+            positionTextField(field)
+        } else if let id = selectedID, let idx = state.annotations.firstIndex(where: { $0.id == id }),
+                  case let .text(_, str, _, _) = state.annotations[idx].shape {
+            state.annotations[idx].shape = .text(origin, str, fs, wrap)
+        }
+        needsDisplay = true
+    }
+
+    func finishTextDrag() {
+        guard let d = textDrag else { return }
+        textDrag = nil
+        if let field = textField {
+            if window?.firstResponder !== field.currentEditor() { window?.makeFirstResponder(field) }
+        } else if let undo = d.undo, d.last != d.start {
+            pushUndo(undo)
+            onChange?()
+        }
+        needsDisplay = true
     }
 
     private func beginTextEditing(existing a: Annotation) {
-        guard case let .text(origin, string, _) = a.shape else { return }
+        guard case let .text(origin, string, _, _) = a.shape else { return }
         selectedID = a.id
         // 편집 중에는 원래 글을 숨긴다
         let before = state
@@ -555,8 +767,9 @@ final class CanvasView: NSView, NSTextFieldDelegate {
     private var pendingTextAnnotation: Annotation?
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
-        if commandSelector == #selector(NSResponder.insertNewline(_:)) { commitText(); return true }
-        if commandSelector == #selector(NSResponder.cancelOperation(_:)) { cancelText(); return true }
+        // Skitch 처럼 Return 은 줄바꿈, Esc 는 확정.
+        if commandSelector == #selector(NSResponder.insertNewline(_:)) { textView.insertNewlineIgnoringFieldEditor(nil); return true }
+        if commandSelector == #selector(NSResponder.cancelOperation(_:)) { commitText(); return true }
         return false
     }
 
@@ -566,8 +779,10 @@ final class CanvasView: NSView, NSTextFieldDelegate {
 
     func commitText() {
         guard let field = textField else { return }
+        let string = editingString.trimmingCharacters(in: .whitespacesAndNewlines)
         textField = nil
-        let string = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        textDrag = nil
+        removeEditHandles()
         field.delegate = nil
         field.removeFromSuperview()
         let base = textUndoBase ?? state
@@ -581,8 +796,9 @@ final class CanvasView: NSView, NSTextFieldDelegate {
             if existing != nil { pushUndo(base); onChange?() } // 기존 글을 지운 것
             selectedID = nil
         } else {
-            var a = existing ?? Annotation(shape: .text(editingTextOrigin, string, editingFontSize), color: color, width: strokeWidth)
-            a.shape = .text(editingTextOrigin, string, editingFontSize)
+            let shape = Shape.text(editingTextOrigin, string, editingFontSize, editingWrap)
+            var a = existing ?? Annotation(shape: shape, color: color, width: strokeWidth)
+            a.shape = shape
             if id != nil { a.color = color }
             pushUndo(base)
             state.annotations.append(a)
@@ -596,6 +812,8 @@ final class CanvasView: NSView, NSTextFieldDelegate {
     private func cancelText() {
         guard let field = textField else { return }
         textField = nil
+        textDrag = nil
+        removeEditHandles()
         field.delegate = nil
         field.removeFromSuperview()
         if let base = textUndoBase { state = base }
@@ -718,6 +936,23 @@ final class CanvasView: NSView, NSTextFieldDelegate {
         setState(next)
     }
 
+    /// 같은 창에 새 이미지를 불러온다. 주석과 실행 취소 기록을 비우고 창에 맞춰 보여 준다.
+    func load(image: CGImage, pixelScale: CGFloat) {
+        cancelText()
+        inProgress = nil
+        dragOrigin = nil
+        moveStartState = nil
+        movingSelection = false
+        lastDragPoint = nil
+        selectedID = nil
+        undoStack.removeAll()
+        redoStack.removeAll()
+        self.pixelScale = pixelScale
+        pixelatedCache = nil
+        setState(DocumentState(base: image, annotations: []))
+        zoom = nil
+    }
+
     private func setState(_ s: DocumentState) {
         if s.base !== state.base { pixelatedDirty = true }
         let oldSize = imagePixelSize
@@ -764,7 +999,7 @@ final class CanvasView: NSView, NSTextFieldDelegate {
         let a = state.annotations[idx]
         switch a.shape {
         case .stamp, .pixelate: return
-        case let .text(o, s, _): commit { $0.annotations[idx].shape = .text(o, s, fontSize) }
+        case let .text(o, s, _, wrap): commit { $0.annotations[idx].shape = .text(o, s, fontSize, wrap) }
         default: commit { $0.annotations[idx].width = strokeWidth }
         }
     }
@@ -924,7 +1159,128 @@ final class CanvasView: NSView, NSTextFieldDelegate {
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         guard sender.draggingSource as? DragTabView == nil,
               let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self]) as? [URL] else { return false }
-        urls.forEach { onOpenImage?($0) }
-        return !urls.isEmpty
+        // 창은 하나만 쓰므로 첫 이미지만 이 창에 연다.
+        guard let url = urls.first else { return false }
+        DispatchQueue.main.async { [weak self] in self?.onOpenImage?(url) }  // 끌기가 끝난 뒤에 확인 창을 띄운다
+        return true
+    }
+}
+
+// MARK: - 글 상자 손잡이
+
+/// 글 상자 손잡이: 양 옆은 줄바꿈 폭, 오른쪽 아래 점은 글자 크기.
+enum TextHandle: CaseIterable {
+    case left, right, corner
+}
+
+/// 주석 손잡이 끌기: 처음 주석과 되돌릴 상태.
+struct ShapeDrag {
+    let handle: EditHandle
+    let start: Annotation
+    let undo: DocumentState
+    var moved: Bool
+}
+
+/// 손잡이 끌기 중 처음 값.
+struct TextDrag {
+    let handle: TextHandle
+    let start: CGPoint
+    var last: CGPoint
+    let origin: CGPoint
+    let fontSize: CGFloat
+    let wrap: CGFloat?
+    let box: CGSize
+    /// 고른 글을 바꿀 때 되돌릴 상태. 편집 중이면 nil(확정할 때 한 번에 되돌린다).
+    let undo: DocumentState?
+}
+
+enum TextBoxArt {
+    /// 바깥쪽으로 볼록한 반원 손잡이(흰 바탕, 파란 테두리). outward: -1 왼쪽, 1 오른쪽.
+    static func drawHalfHandle(center c: CGPoint, outward: CGFloat) {
+        let r = TextBoxLayout.handleRadius
+        let path = NSBezierPath()
+        path.appendArc(withCenter: c, radius: r, startAngle: outward < 0 ? 90 : -90, endAngle: outward < 0 ? 270 : 90)
+        path.close()
+        Theme.textBoxHandleFill.setFill()
+        path.fill()
+        path.lineWidth = TextBoxLayout.handleLineWidth
+        Theme.textBoxBar.setStroke()
+        path.stroke()
+    }
+}
+
+/// 편집 중 글 상자 양 끝의 막대와 반원 손잡이. 눌러도 입력 칸의 초점을 빼앗지 않는다.
+final class TextHandleView: NSView {
+    let handle: TextHandle
+    private weak var canvas: CanvasView?
+
+    init(handle: TextHandle, canvas: CanvasView) {
+        self.handle = handle
+        self.canvas = canvas
+        super.init(frame: .zero)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var isFlipped: Bool { true }
+    override var acceptsFirstResponder: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let b = TextBoxLayout.barWidth
+        let bar = handle == .left ? CGRect(x: bounds.maxX - b, y: 0, width: b, height: bounds.height)
+                                  : CGRect(x: 0, y: 0, width: b, height: bounds.height)
+        Theme.textBoxBar.setFill()
+        bar.fill()
+        let c = CGPoint(x: handle == .left ? bar.minX : bar.maxX, y: bounds.midY)
+        TextBoxArt.drawHalfHandle(center: c, outward: handle == .left ? -1 : 1)
+    }
+
+    override func resetCursorRects() { addCursorRect(bounds, cursor: .resizeLeftRight) }
+
+    private func imagePoint(_ e: NSEvent) -> CGPoint? {
+        guard let canvas else { return nil }
+        return canvas.toImage(canvas.convert(e.locationInWindow, from: nil))
+    }
+
+    override func mouseDown(with event: NSEvent) { if let p = imagePoint(event) { canvas?.beginTextDrag(handle, at: p) } }
+    override func mouseDragged(with event: NSEvent) { if let p = imagePoint(event) { canvas?.updateTextDrag(p) } }
+    override func mouseUp(with event: NSEvent) { canvas?.finishTextDrag() }
+}
+
+/// 캔버스 커서 종류.
+enum CanvasCursor {
+    case tool, move
+
+    /// 네 방향 이동 커서(macOS 14 에는 기본 제공이 없어 SF Symbol 로 그린다).
+    @MainActor static let moveCursor: NSCursor = {
+        let size = NSSize(width: 22, height: 22)
+        let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .bold)
+        guard let symbol = NSImage(systemSymbolName: CursorArt.moveSymbol, accessibilityDescription: nil)?
+            .withSymbolConfiguration(config) else { return .openHand }
+        let image = NSImage(size: size, flipped: false) { r in
+            let s = symbol.size
+            let base = CGRect(x: (r.width - s.width) / 2, y: (r.height - s.height) / 2, width: s.width, height: s.height)
+            // 흰 테두리(사방으로 1pt 밀어 그림) 위에 검은 화살표
+            for (dx, dy) in [(-1.2, 0.0), (1.2, 0.0), (0.0, -1.2), (0.0, 1.2), (-0.9, -0.9), (0.9, 0.9), (-0.9, 0.9), (0.9, -0.9)] {
+                CursorArt.tinted(symbol, .white).draw(in: base.offsetBy(dx: dx, dy: dy))
+            }
+            CursorArt.tinted(symbol, .black).draw(in: base)
+            return true
+        }
+        return NSCursor(image: image, hotSpot: NSPoint(x: size.width / 2, y: size.height / 2))
+    }()
+}
+
+enum CursorArt {
+    static let moveSymbol = "arrow.up.and.down.and.arrow.left.and.right"
+
+    static func tinted(_ image: NSImage, _ color: NSColor) -> NSImage {
+        NSImage(size: image.size, flipped: false) { r in
+            image.draw(in: r)
+            color.set()
+            r.fill(using: .sourceAtop)
+            return true
+        }
     }
 }

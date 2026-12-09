@@ -175,6 +175,57 @@ final class UITestRunner {
                        provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
     }
 
+    static func makeImage(_ px: [UInt8], width: Int, height: Int) -> CGImage? {
+        guard let provider = CGDataProvider(data: Data(px) as CFData) else { return nil }
+        return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
+                       space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                       provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+    }
+
+    /// 예전 방식: CIPixellate(칸 가운데 한 점 색). 비교용.
+    static func ciPixellate(_ img: CGImage, block: CGFloat, alignTop: Bool) -> CGImage? {
+        let f = CIFilter.pixellate()
+        f.inputImage = CIImage(cgImage: img).clampedToExtent()
+        f.scale = Float(block)
+        f.center = alignTop ? CGPoint(x: 0, y: CGFloat(img.height)) : .zero
+        let r = CGRect(x: 0, y: 0, width: img.width, height: img.height)
+        return f.outputImage.flatMap { CIContext(options: [.workingColorSpace: Renderer.colorSpace]).createCGImage($0, from: r, format: .RGBA8, colorSpace: Renderer.colorSpace) }
+    }
+
+    /// 가짜 터미널 화면: 어두운 바탕에 밝은 고정폭 글자.
+    static func terminalImage(width: Int, height: Int) -> CGImage? {
+        guard let ctx = Renderer.makeContext(width: width, height: height) else { return nil }
+        ctx.setFillColor(CGColor(srgbRed: 0.12, green: 0.12, blue: 0.13, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+        let font = NSFont.monospacedSystemFont(ofSize: 26, weight: .regular)
+        let lines = ["$ swift build -c release", "Compiling Snapmark Renderer.swift", "Build complete! (12.34s)",
+                     "$ ls -la Sources/Snapmark", "total 1024 drwxr-xr-x  14 user", "-rw-r--r--  Annotation.swift 4821"]
+        for (i, l) in lines.enumerated() {
+            NSAttributedString(string: l, attributes: [.font: font, .foregroundColor: NSColor(white: 0.92, alpha: 1)])
+                .draw(at: CGPoint(x: 12, y: CGFloat(height) - 44 - CGFloat(i) * 44))
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        return ctx.makeImage()
+    }
+
+    /// 칸 하나하나의 밝기(0~255, 칸 왼쪽 위 모서리 다음 픽셀) 평균·표준편차·최대.
+    static func blockStats(_ img: CGImage, block: Int) -> (mean: Int, sd: Int, max: Int) {
+        let rep = NSBitmapImageRep(cgImage: img)
+        var v: [Double] = []
+        for by in stride(from: 0, to: img.height - block, by: block) {
+            for bx in stride(from: 0, to: img.width - block, by: block) {
+                guard let c = rep.colorAt(x: bx + block / 2, y: by + block / 2)?.usingColorSpace(.sRGB) else { continue }
+                v.append((0.299 * c.redComponent + 0.587 * c.greenComponent + 0.114 * c.blueComponent) * 255)
+            }
+        }
+        guard !v.isEmpty else { return (0, 0, 0) }
+        let m = v.reduce(0, +) / Double(v.count)
+        let sd = (v.map { ($0 - m) * ($0 - m) }.reduce(0, +) / Double(v.count)).squareRoot()
+        return (Int(m.rounded()), Int(sd.rounded()), Int(v.max()!.rounded()))
+    }
+
     /// 모자이크 그림에서 왼쪽 위부터 가로·세로로 색이 바뀌는 자리(픽셀, 위가 0).
     static func mosaicEdges(_ img: CGImage, row: Int, col: Int, limit: Int) -> (x: [Int], y: [Int]) {
         let rep = NSBitmapImageRep(cgImage: img)
@@ -197,15 +248,61 @@ final class UITestRunner {
                   let d = NSBitmapImageRep(cgImage: c).representation(using: .png, properties: [:]) else { return }
             try? d.write(to: outDir.appendingPathComponent(name))
         }
-        let oldF = CIFilter.pixellate()
-        oldF.inputImage = CIImage(cgImage: base).clampedToExtent()
-        oldF.scale = Float(max(10, CGFloat(max(base.width, base.height)) / 70))
-        oldF.center = .zero
-        let oldImg = oldF.outputImage.flatMap { CIContext().createCGImage($0, from: CGRect(x: 0, y: 0, width: base.width, height: base.height)) }
         save(base, "mosaic-original.png")
-        save(oldImg, "mosaic-old.png")
+        save(Self.ciPixellate(base, block: max(10, CGFloat(max(base.width, base.height)) / 70), alignTop: false), "mosaic-old.png")
         save(Renderer.pixelated(base, pixelScale: ps), "mosaic-new.png")
-        print("     모자이크 비교: 배율 \(ps), 예전 칸 \(Int(max(10, CGFloat(max(base.width, base.height)) / 70)))px, 새 칸 \(Int(MosaicStyle.blockPixels(pixelScale: ps)))px")
+
+        // 가짜 터미널 글자 그림: 원본 / 예전(CIPixellate, 칸 가운데 한 점) / 새(칸 평균)
+        if let term = Self.terminalImage(width: 720, height: 300) {
+            let blk = MosaicStyle.blockPixels(pixelScale: 2)
+            let center = Self.ciPixellate(term, block: blk, alignTop: true)
+            var t0 = Date()
+            let avg = Renderer.pixelated(term, pixelScale: 2)
+            _ = t0
+            for (img, name) in [(Optional(term), "mosaic-term-original.png"), (center, "mosaic-term-center.png"), (avg, "mosaic-term-avg.png")] {
+                if let img, let d = NSBitmapImageRep(cgImage: img).representation(using: .png, properties: [:]) {
+                    try? d.write(to: outDir.appendingPathComponent(name))
+                }
+            }
+            if let c = center, let a = avg {
+                let sc = Self.blockStats(c, block: Int(blk)), sa = Self.blockStats(a, block: Int(blk))
+                print("     가짜 글자 칸 밝기: 가운데 점 평균 \(sc.mean) 표준편차 \(sc.sd) 최대 \(sc.max) / 칸 평균 평균 \(sa.mean) 표준편차 \(sa.sd) 최대 \(sa.max)")
+                expect(sa.sd < sc.sd && sa.max < sc.max, "칸 평균은 가운데 점보다 칸 밝기 표준편차·최대가 작다")
+            }
+            // 큰 그림 걸리는 시간
+            for (w, h) in [(3024, 1964), (6048, 3928)] {
+                if let big = Self.gradientImage(width: w, height: h) {
+                    t0 = Date()
+                    _ = Renderer.pixelated(big, pixelScale: 2)
+                    print("     모자이크 시간 \(w)×\(h): \(Int(Date().timeIntervalSince(t0) * 1000))ms")
+                }
+            }
+        }
+
+        // 가는 흰 선 하나가 든 칸: 평균은 바탕과 흰색 사이, CIPixellate 는 가운데 한 점
+        do {
+            let b = Int(MosaicStyle.blockPixels(pixelScale: 1)), side = b * 4
+            var px = [UInt8](repeating: 0, count: side * side * 4)
+            for y in 0..<side { for x in 0..<side { let i = (y * side + x) * 4
+                let white = x == b + b / 2   // 둘째 칸 가운데 세로 1px 흰 선
+                px[i] = white ? 255 : 20; px[i + 1] = white ? 255 : 20; px[i + 2] = white ? 255 : 20; px[i + 3] = 255 } }
+            let img = Self.makeImage(px, width: side, height: side)
+            if let img, let a = Renderer.pixelated(img, pixelScale: 1), let c = Self.ciPixellate(img, block: CGFloat(b), alignTop: true) {
+                let ra = NSBitmapImageRep(cgImage: a), rc = NSBitmapImageRep(cgImage: c)
+                // 색 관리 변환 없이 바이트 그대로 읽는다
+                func lum(_ r: NSBitmapImageRep, _ x: Int, _ y: Int) -> Int {
+                    guard let d = r.bitmapData else { return -1 }
+                    return Int(d[y * r.bytesPerRow + x * (r.bitsPerPixel / 8)])
+                }
+                let want = (255 + 20 * (b - 1) + b / 2) / b
+                let va = lum(ra, b + 1, 1), vc = lum(rc, b + 1, 1)
+                print("     가는 흰 선 칸: 칸 평균 \(va) (기대 \(want)), CIPixellate \(vc), 바탕 20")
+                expect(abs(va - want) <= 1, "가는 흰 선이 든 칸은 평균색(\(want))")
+                expect(lum(ra, b, b - 1) == va && lum(ra, 2 * b - 1, 0) == va, "평균 칸 안은 한 색")
+                expect(vc == 255 || vc == 20, "CIPixellate 는 칸 가운데 한 점 색(\(vc))을 쓴다 — 원인 확인")
+                expect(lum(ra, 0, 0) == 20, "흰 선 없는 칸은 바탕색 그대로")
+            } else { expect(false, "가는 흰 선 그림 만들기") }
+        }
         // 그림 크기 둘 × 배율 둘: 칸 크기(pt)가 늘 같아야 한다
         for (w, h) in [(900, 600), (3024, 1964)] {
             for ps in [CGFloat(1), 2] {

@@ -15,17 +15,52 @@ enum Renderer {
     private static let ciContext = CIContext(options: [.workingColorSpace: colorSpace])
 
     /// 전체 이미지를 모자이크한 사본. 모자이크 영역은 이 사본을 잘라 그린다.
-    /// 그림 전체를 모자이크 칸으로 나눈 그림. 칸 크기는 pt 기준(MosaicStyle.blockPoints × pixelScale)이라
-    /// 그림 크기와 상관없이 같고, 격자는 그림 왼쪽 위(0,0)에 맞춘다.
+    /// 칸 크기는 pt 기준(MosaicStyle.blockPoints × pixelScale)이라 그림 크기와 상관없이 같고, 격자는 그림 왼쪽 위(0,0)에 맞춘다.
+    /// 칸은 그 안 모든 픽셀의 평균 색으로 채운다(Skitch 와 같다). 가장자리의 덜 찬 칸은 안에 있는 픽셀만 평균한다.
+    /// CIPixellate 는 칸 가운데 한 점 색을 써서 글자 위에서 흰 칸이 띄엄띄엄 튀므로 쓰지 않는다.
     static func pixelated(_ base: CGImage, pixelScale: CGFloat) -> CGImage? {
-        let input = CIImage(cgImage: base)
-        let filter = CIFilter.pixellate()
-        filter.inputImage = input.clampedToExtent()
-        filter.scale = Float(MosaicStyle.blockPixels(pixelScale: pixelScale))
-        // center 는 칸 경계가 지나는 점. CI 좌표는 아래가 0 이라 그림 위쪽 끝(height)에 맞춘다.
-        filter.center = CGPoint(x: 0, y: CGFloat(base.height))
-        guard let output = filter.outputImage?.cropped(to: input.extent) else { return nil }
-        return ciContext.createCGImage(output, from: input.extent, format: .RGBA8, colorSpace: colorSpace)
+        let w = base.width, h = base.height
+        let b = Int(MosaicStyle.blockPixels(pixelScale: pixelScale))
+        guard w > 0, h > 0, let ctx = makeContext(width: w, height: h), let data = ctx.data else { return nil }
+        ctx.draw(base, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let rowBytes = ctx.bytesPerRow
+        let px = data.bindMemory(to: UInt8.self, capacity: rowBytes * h)
+        let cols = (w + b - 1) / b
+        var sums = [UInt32](repeating: 0, count: cols * 4)
+        sums.withUnsafeMutableBufferPointer { sum in
+            var y0 = 0
+            while y0 < h {
+                let y1 = min(h, y0 + b)
+                for i in 0..<sum.count { sum[i] = 0 }
+                // 칸 줄 합계(메모리 첫 줄이 그림 위쪽)
+                for y in y0..<y1 {
+                    let row = px + y * rowBytes
+                    for c in 0..<cols {
+                        let x1 = min(w, (c + 1) * b)
+                        var r: UInt32 = 0, g: UInt32 = 0, bl: UInt32 = 0, a: UInt32 = 0
+                        var p = row + c * b * 4
+                        for _ in (c * b)..<x1 {
+                            r &+= UInt32(p[0]); g &+= UInt32(p[1]); bl &+= UInt32(p[2]); a &+= UInt32(p[3])
+                            p += 4
+                        }
+                        sum[c * 4] &+= r; sum[c * 4 + 1] &+= g; sum[c * 4 + 2] &+= bl; sum[c * 4 + 3] &+= a
+                    }
+                }
+                // 평균으로 칸 채우기(반올림)
+                for c in 0..<cols {
+                    let x0 = c * b, x1 = min(w, x0 + b)
+                    let n = UInt32((x1 - x0) * (y1 - y0)), half = n / 2
+                    let v = (UInt8((sum[c * 4] + half) / n), UInt8((sum[c * 4 + 1] + half) / n),
+                             UInt8((sum[c * 4 + 2] + half) / n), UInt8((sum[c * 4 + 3] + half) / n))
+                    for y in y0..<y1 {
+                        var p = px + y * rowBytes + x0 * 4
+                        for _ in x0..<x1 { p[0] = v.0; p[1] = v.1; p[2] = v.2; p[3] = v.3; p += 4 }
+                    }
+                }
+                y0 = y1
+            }
+        }
+        return ctx.makeImage()
     }
 
     static func makeContext(width: Int, height: Int) -> CGContext? {

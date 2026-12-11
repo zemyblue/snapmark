@@ -29,6 +29,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         setUpStatusItem()
+        Updater.shared.start()
         let failed = CaptureMode.allCases.filter { mode in
             !HotKeyCenter.shared.register(id: UInt32(mode.rawValue + 1), keyCode: mode.hotKeyCode,
                                           modifiers: CaptureMode.hotKeyModifiers) { [weak self] in self?.capture(mode) }
@@ -63,6 +64,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // 창은 하나만 쓰므로 첫 이미지만 연다.
         urls.first.map { openImage(url: $0) }
     }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        Updater.shared.applicationWillTerminate()
+    }
+
+    @objc func checkForUpdates(_ sender: Any?) { Updater.shared.check(userInitiated: true) }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         editors.forEach { $0.canvas.finishTextEditing() }
@@ -240,6 +247,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let login = menu.addItem(withTitle: "로그인 시 자동 실행", action: #selector(toggleLaunchAtLogin(_:)), keyEquivalent: "")
         login.target = self
         launchAtLoginItem = login
+        menu.addItem(withTitle: "업데이트 확인…", action: #selector(checkForUpdates(_:)), keyEquivalent: "").target = self
         menu.addItem(withTitle: "\(AppInfo.displayName) 종료", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
         menu.delegate = self
         item.menu = menu
@@ -311,6 +319,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let appMenu = NSMenu()
         _ = add(appMenu, "\(AppInfo.displayName) 정보", #selector(NSApplication.orderFrontStandardAboutPanel(_:)))
+        _ = add(appMenu, "업데이트 확인…", #selector(checkForUpdates(_:)), target: self)
         appMenu.addItem(.separator())
         _ = add(appMenu, "설정…", #selector(showPreferences(_:)), ",", target: self)
         appMenu.addItem(.separator())

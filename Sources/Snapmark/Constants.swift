@@ -693,6 +693,9 @@ enum DefaultsKey: String, CaseIterable {
     case captureDelay
     case pdfScaleMode
     case lastCaptureRect
+    case autoCheckUpdates
+    case lastUpdateCheck
+    case skippedUpdateVersion
 
     static let defaultCaptureDelay = 5
     static let captureDelayRange = 1...15
@@ -706,6 +709,7 @@ enum DefaultsKey: String, CaseIterable {
             DefaultsKey.showCaptureOptions.rawValue: true,
             DefaultsKey.captureDelay.rawValue: defaultCaptureDelay,
             DefaultsKey.pdfScaleMode.rawValue: PDFScaleMode.printSize.rawValue,
+            DefaultsKey.autoCheckUpdates.rawValue: true,
         ]
     }
 

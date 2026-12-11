@@ -66,6 +66,33 @@ enum CommandLineMode {
     }
 
     /// --make-icon <출력.png> <크기>: 앱 아이콘을 코드로 그린다.
+    /// --update-test <앱 묶음> <기대 버전>: SNAPMARK_UPDATE_FEED 의 릴리즈로 그 앱을 바꿔 넣고(다시 열지 않음) 버전을 확인한다.
+    static func updateTest(target: String, expect: String) -> Int32 {
+        let app = URL(fileURLWithPath: target)
+        guard let current = AppVersion.of(bundleAt: app), let expected = AppVersion(expect) else { print("버전을 읽지 못함"); return 1 }
+        do {
+            guard let info = try UpdateEngine.latestRelease() else { print("릴리즈 없음(초안·미리 보기)"); return 1 }
+            print("지금 \(current), 최신 \(info.version), SHA-256 \(info.sha256 == nil ? "없음" : "있음")")
+            guard current < info.version else { print("새 버전 없음"); return info.version == expected ? 0 : 1 }
+            let staged = try UpdateEngine.download(info)
+            print("받아서 확인함: \(staged.path)")
+            guard UpdateEngine.canReplace(app) else { print("바꿔 넣을 수 없음"); return 1 }
+            // 앱 대신 잠깐 도는 프로세스가 끝나기를 기다렸다가 바꾼다.
+            let waiter = Process()
+            waiter.executableURL = URL(fileURLWithPath: "/bin/sleep")
+            waiter.arguments = ["1"]
+            try waiter.run()
+            let swap = try UpdateEngine.launchSwap(pid: waiter.processIdentifier, staged: staged, target: app, relaunch: false)
+            swap.waitUntilExit()
+            let after = AppVersion.of(bundleAt: app)
+            print("바꾼 뒤 \(after?.description ?? "없음"), 임시 폴더 남음: \(FileManager.default.fileExists(atPath: staged.path))")
+            return after == expected ? 0 : 1
+        } catch {
+            print("실패: \(error.localizedDescription)")
+            return 1
+        }
+    }
+
     static func makeIcon(output: String, size: Int) -> Int32 {
         guard let ctx = Renderer.makeContext(width: size, height: size) else { return 1 }
         let s = CGFloat(size)
@@ -192,6 +219,7 @@ enum CommandLineFlag: String {
     case makeIcon = "--make-icon"
     case makeSample = "--make-sample"
     case uiTest = "--ui-test"
+    case updateTest = "--update-test"
 }
 
 let args = CommandLine.arguments
@@ -201,6 +229,7 @@ if args.count >= 4, let flag = CommandLineFlag(rawValue: args[1]) {
     case .makeIcon: exit(CommandLineMode.makeIcon(output: args[2], size: Int(args[3]) ?? 1024))
     case .makeSample: exit(CommandLineMode.makeSample(output: args[2], width: Int(args[3]) ?? 3024))
     case .uiTest: break
+    case .updateTest: exit(CommandLineMode.updateTest(target: args[2], expect: args[3]))
     }
 }
 

@@ -16,10 +16,11 @@ final class PreferencesWindowController: NSWindowController {
         (.typeToCreateText, "캔버스에 입력하면 새 텍스트 만들기"),
         (.autoExpandCanvas, "자동 확장 캔버스"),
         (.showCaptureOptions, "화면 캡처 후에 고급 옵션 표시"),
+        (.autoCheckUpdates, "새 버전 자동으로 확인"),
     ]
 
     init() {
-        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 560, height: 300),
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 560, height: 330),
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.title = "환경설정"
         window.isReleasedWhenClosed = false

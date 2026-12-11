@@ -1214,7 +1214,91 @@ final class UITestRunner {
         print("15. 창 하나만 쓰기 (새 이미지는 같은 창에)")
         testSingleWindow()
 
+        print("16. 새 버전 확인")
+        testUpdater()
+
         finish(nil)
+    }
+
+    private func testUpdater() {
+        func v(_ s: String) -> AppVersion? { AppVersion(s) }
+        expect(v("v0.2.1")! == v("0.2.1")! && v("0.2")! == v("0.2.0")!, "버전 읽기(v 붙음, 자리 수 다름)")
+        expect(v("0.10.0")! > v("0.9.9")! && v("1.0")! > v("0.99.99")! && v("0.2.1")! < v("0.2.2")!, "버전을 숫자로 비교")
+        expect(v("abc") == nil && v("1..2") == nil && v("") == nil, "잘못된 버전 거름")
+
+        func feed(tag: String, draft: Bool = false, asset: String? = nil, digest: String? = "sha256:ABCD") -> Data {
+            let name = asset ?? "Snapmark-\(tag.dropFirst()).zip"
+            var a: [String: Any] = ["name": name, "browser_download_url": "https://example.invalid/\(name)"]
+            if let digest { a["digest"] = digest }
+            let obj: [String: Any] = ["tag_name": tag, "draft": draft, "prerelease": false,
+                                      "html_url": "https://example.invalid/r", "assets": [a]]
+            return try! JSONSerialization.data(withJSONObject: obj)
+        }
+        /// 읽기 결과: 오류면 ok == false.
+        func parsed(_ d: Data) -> (ok: Bool, info: ReleaseInfo?) {
+            do { return (true, try UpdateEngine.parse(d)) } catch { return (false, nil) }
+        }
+        let info = parsed(feed(tag: "v0.3.0")).info
+        expect(info?.version == v("0.3.0") && info?.sha256 == "abcd" && info?.zipURL.lastPathComponent == "Snapmark-0.3.0.zip",
+               "릴리즈 정보 읽기(버전, 파일, SHA-256)")
+        let draft = parsed(feed(tag: "v0.3.0", draft: true))
+        expect(draft.ok && draft.info == nil, "초안 릴리즈는 무시")
+        expect(!parsed(feed(tag: "v0.3.0", asset: "other.zip")).ok, "압축 파일 없으면 오류")
+        let noDigest = parsed(feed(tag: "v0.3.0", digest: nil))
+        expect(noDigest.ok && noDigest.info?.sha256 == nil, "SHA-256 없는 릴리즈도 읽음")
+
+        // 확인 창: 지금 버전 0.2.1, 새 버전 0.3.0
+        setenv(UpdateConfig.currentVersionEnv, "0.2.1", 1)
+        let key = DefaultsKey.skippedUpdateVersion.rawValue
+        UserDefaults.standard.removeObject(forKey: key)
+        guard let newer = info else { expect(false, "릴리즈 정보"); return }
+        var choices: [AppVersion] = []
+        Updater.choiceOverride = { choices.append($0.version); return .later }
+        var p0 = Updater.promptCount
+        Updater.shared.handle(.success(newer), userInitiated: false)
+        expect(Updater.promptCount == p0 + 1 && choices.last == v("0.3.0"), "새 버전이면 알림")
+
+        p0 = Updater.promptCount
+        Updater.shared.handle(.success(parsed(feed(tag: "v0.2.1")).info), userInitiated: false)
+        Updater.shared.handle(.success(nil), userInitiated: false)
+        Updater.shared.handle(.failure(UpdateError.digestMismatch), userInitiated: false)
+        expect(Updater.promptCount == p0, "같은 버전·릴리즈 없음·자동 확인 실패는 조용히 넘김")
+
+        Updater.choiceOverride = { _ in .skip }
+        Updater.shared.handle(.success(newer), userInitiated: false)
+        expect(UserDefaults.standard.string(forKey: key) == "0.3.0", "이 버전 건너뛰기 저장")
+        Updater.choiceOverride = { _ in .later }
+        p0 = Updater.promptCount
+        Updater.shared.handle(.success(newer), userInitiated: false)
+        expect(Updater.promptCount == p0, "건너뛴 버전은 자동 확인에서 다시 묻지 않음")
+        Updater.shared.handle(.success(newer), userInitiated: true)
+        expect(Updater.promptCount == p0 + 1, "메뉴에서 확인하면 건너뛴 버전도 알림")
+        let newest = parsed(feed(tag: "v0.4.0")).info
+        Updater.shared.handle(.success(newest), userInitiated: false)
+        expect(Updater.promptCount == p0 + 2, "더 새 버전은 다시 알림")
+        Updater.choiceOverride = nil
+        UserDefaults.standard.removeObject(forKey: key)
+
+        expect(menuItemTitled("업데이트 확인…") != nil, "메뉴에 업데이트 확인")
+        let alert = Updater.makeAlert(newer, current: v("0.2.1")!)
+        expect(alert.buttons.map(\.title) == ["지금 업데이트", "나중에", "이 버전 건너뛰기"], "알림 단추 3개")
+        alert.beginSheetModal(for: window) { _ in }
+        pump(0.6)
+        snapshotWindow(window, "update-alert")
+        window.endSheet(alert.window)
+        pump(0.3)
+        unsetenv(UpdateConfig.currentVersionEnv)
+    }
+
+    private func menuItemTitled(_ title: String) -> NSMenuItem? {
+        func find(_ m: NSMenu) -> NSMenuItem? {
+            for i in m.items {
+                if i.title == title { return i }
+                if let sub = i.submenu, let f = find(sub) { return f }
+            }
+            return nil
+        }
+        return NSApp.mainMenu.flatMap(find)
     }
 
     private func overlayEvent(_ type: NSEvent.EventType, _ w: NSWindow, _ global: CGPoint) {

@@ -1392,6 +1392,29 @@ final class UITestRunner {
         expect(app.editors.count == before && windows() == 1, "끌어 놓은 뒤에도 창 1개 (\(windows()))")
         EditorWindowController.replaceChoiceOverride = nil
 
+        // 종료: 저장하지 않은 캡처(주석 없음)도 먼저 묻는다
+        expect(editor.needsSavePrompt && !editor.isDirty, "주석 없는 캡처도 저장 전 상태")
+        EditorWindowController.closeChoiceOverride = { .cancel }
+        var c0 = EditorWindowController.closePromptCount
+        expect(app.applicationShouldTerminate(NSApp) == .terminateCancel && EditorWindowController.closePromptCount == c0 + 1,
+               "저장 안 한 캡처로 종료 → 확인 창, 취소하면 종료 안 함")
+        expect(app.editors.count == before && windows() == 1, "종료 취소 뒤 창 그대로")
+
+        // 주석이 있어도 묻는다
+        canvas.addAnnotations([Annotation(shape: .rectangle(CGRect(x: 20, y: 20, width: 60, height: 40)), color: .red, width: 3)])
+        c0 = EditorWindowController.closePromptCount
+        expect(app.applicationShouldTerminate(NSApp) == .terminateCancel && EditorWindowController.closePromptCount == c0 + 1,
+               "주석 있는 노트로 종료 → 확인 창")
+
+        // 빈 캔버스는 묻지 않는다
+        EditorWindowController.replaceChoiceOverride = { .discard }
+        _ = app.openEditor(image: blank, pixelScale: 1, title: AppInfo.blankTitle, hasContent: false)
+        EditorWindowController.replaceChoiceOverride = nil
+        c0 = EditorWindowController.closePromptCount
+        expect(!editor.needsSavePrompt && app.applicationShouldTerminate(NSApp) == .terminateNow
+               && EditorWindowController.closePromptCount == c0, "빈 캔버스는 묻지 않고 종료")
+        EditorWindowController.closeChoiceOverride = nil
+
         let alert = EditorWindowController.makeReplaceAlert()
         alert.beginSheetModal(for: window) { _ in }
         pump(0.6)

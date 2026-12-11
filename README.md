@@ -10,11 +10,11 @@ Skitch 의 코드·그림·문구는 쓰지 않았다(버튼 이름 같은 흔�
 
 ### 이 맥
 ```bash
-scripts/build-app.sh --install     # 빌드 → dist/Snapmark.app, dist/Snapmark-0.2.0.zip, ~/Applications 에 설치
+scripts/build-app.sh --install     # 빌드 → dist/Snapmark.app, dist/Snapmark-0.2.1.zip, ~/Applications 에 설치
 ```
 
 ### 다른 맥
-1. `dist/Snapmark-0.2.0.zip` 을 옮겨서 푼다(에어드롭, USB, 클라우드 아무거나).
+1. `dist/Snapmark-0.2.1.zip` 을 옮겨서 푼다(에어드롭, USB, 클라우드 아무거나).
 2. 터미널에서 푼 폴더로 가서 `./install.sh` 를 실행한다. `~/Applications` 에 설치하고 격리 표시를 지운 뒤 앱을 연다.
    - `/Applications` 에 두려면 `./install.sh --system`
    - 터미널 없이 하려면: `Snapmark.app` 을 응용 프로그램 폴더로 끌어 놓고, 처음 한 번은 **우클릭 → 열기**. 막히면 시스템 설정 > 개인정보 보호 및 보안 맨 아래의 **그래도 열기**.

@@ -66,7 +66,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         editors.forEach { $0.canvas.finishTextEditing() }
-        for e in editors where e.isDirty {
+        for e in editors where e.needsSavePrompt {
             e.window?.makeKeyAndOrderFront(nil)
             guard e.windowShouldClose(e.window!) else { return .terminateCancel }
             e.window?.isDocumentEdited = false

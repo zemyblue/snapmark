@@ -668,20 +668,41 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
 
     // MARK: 창 닫기
 
+    /// 닫거나 종료할 때 저장할지 물어야 하는지: 주석·변경이 있거나, 저장·복사·끌어내기를 하지 않은 캡처가 있으면 true.
+    var needsSavePrompt: Bool { isDirty || hasUnkeptContent }
+
+    /// 시험에서 닫기 확인 창 대신 답을 정한다.
+    static var closeChoiceOverride: (() -> ReplaceChoice)?
+    /// 시험에서 닫기 확인 창이 몇 번 떴는지 센다.
+    private(set) static var closePromptCount = 0
+
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         canvas.finishTextEditing() // 입력 중인 글도 저장 여부 판단에 넣는다
-        guard isDirty, !closingWithoutPrompt else { return true }
+        guard needsSavePrompt, !closingWithoutPrompt else { return true }
+        Self.closePromptCount += 1
+        switch Self.closeChoiceOverride?() ?? askCloseChoice() {
+        case .save: return runSavePanel()
+        case .discard: return true
+        case .cancel: return false
+        }
+    }
+
+    private func askCloseChoice() -> ReplaceChoice {
+        switch Self.makeCloseAlert().runModal() {
+        case .alertFirstButtonReturn: return .discard
+        case .alertThirdButtonReturn: return .save
+        default: return .cancel
+        }
+    }
+
+    static func makeCloseAlert() -> NSAlert {
         let alert = NSAlert()
         alert.messageText = "현재 노트 삭제"
         alert.informativeText = "저장하거나 복사하지 않은 변경이 있습니다. 현재 노트를 삭제하면 실행 취소할 수 없습니다."
         alert.addButton(withTitle: "노트 삭제")
         alert.addButton(withTitle: "취소")
         alert.addButton(withTitle: "저장…")
-        switch alert.runModal() {
-        case .alertFirstButtonReturn: return true
-        case .alertThirdButtonReturn: return runSavePanel()
-        default: return false
-        }
+        return alert
     }
 
     func windowWillClose(_ notification: Notification) {
